@@ -773,11 +773,14 @@ def test_a_quotation_question_is_answered_from_quotations(monkeypatch):
     d = pj.search(p)
     assert d["quotations"] and d["count"] == 1
     text = pj.to_context(p, d)
-    assert "ข้อมูลใบเสนอราคา (Quotation เลข QE…" in text and "ห้ามเรียกว่าใบประเมิน" in text
-    assert "[QE2611001] ฉบับที่ 1 · จากใบประเมิน E26110834" in text and "THB 1 ใบ รวม 12,000.00" in text
+    assert "ข้อมูลใบเสนอราคา (Quotation เลข QE…" in text and "ห้ามเรียกหรืออ้างว่าใบประเมิน" in text
+    assert "[QE2611001] ฉบับที่ 1 · (อ้างอิงใบประเมิน E26110834 — บอกเฉพาะเมื่อผู้ใช้ถาม)" in text
+    assert "THB 1 ใบ รวม 12,000.00" in text
     table = pj.list_table(p, d["rows"], d["count"])
     assert table.startswith("**รายการทั้งหมด 1 ใบ**")
-    assert "| QE2611001 | 1 | E26110834 | กล่อง | ศิริ | สมชาย | อนุมัติแล้ว | 12,000.00 THB | 2026-11-30 16:43 |" in table
+    # quotation columns only: an estimate-number column read as mixing the two (2026-12-03)
+    assert "| เลขที่ใบเสนอราคา | ฉบับที่ | ชื่องาน |" in table and "E26110834" not in table
+    assert "| QE2611001 | 1 | กล่อง | ศิริ | สมชาย | อนุมัติแล้ว | 12,000.00 THB | 2026-11-30 16:43 |" in table
     none = pj.to_context(p, {"rows": [], "count": 0, "by_currency": [], "quotations": True})
     assert "ไม่พบ 'ใบเสนอราคา'" in none and "ห้ามเอาใบประเมินมาตอบแทน" in none
 
@@ -796,6 +799,8 @@ def test_a_quotation_question_goes_to_quotations_in_the_chat(live, monkeypatch):
     monkeypatch.setattr(pj, "plan", REAL_PLAN)
     stream("ใบเสนอราคาที่อนุมัติแล้วเดือนพฤศจิกายน")
     assert live.queries[-1]["doc_kind"] == "quotation"
+    import llm
+    assert "ห้ามเรียกสลับ ห้ามพูดถึงอีกชนิดหนึ่ง" in llm.SYSTEM_PROMPT_PRICED_JOBS
     stream("ใบประเมินราคาที่อนุมัติแล้วเดือนพฤศจิกายน")
     assert live.queries[-1]["doc_kind"] == "estimate"
 

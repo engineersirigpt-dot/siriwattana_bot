@@ -2343,7 +2343,8 @@ def _try_priced_jobs_answer(
         from llm import SYSTEM_PROMPT_PRICED_JOBS
 
         answer, answer_usage = answer_with_files(
-            question, [], [("ระบบประเมินราคา", context)], history=history,
+            question, [], [("ระบบใบเสนอราคา" if data.get("quotations") else "ระบบประเมินราคา", context)],
+            history=history,
             system_prompt=SYSTEM_PROMPT_PRICED_JOBS,
         )
     except Exception as e:

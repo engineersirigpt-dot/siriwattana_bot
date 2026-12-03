@@ -718,9 +718,10 @@ def quote_table(p: dict, rows: list[dict], count: int) -> str:
     approve = p.get("status") == "approve"
     title = (f"รายการล่าสุด {len(shown):,} จากทั้งหมด {count:,} ใบ" if count > len(shown)
              else f"รายการทั้งหมด {count:,} ใบ")
-    head = (f"| เลขที่ | ฉบับที่ | จากใบประเมิน | ชื่องาน | ลูกค้า | AE | สถานะ | ยอดรวม | "
-            f"{'อนุมัติเมื่อ' if approve else 'วันที่ออก'} |\n|---|---:|---|---|---|---|---|---:|---|")
-    body = [f"| {_cell(r.get('quotation_id'), 14)} | {r.get('revision') or 0} | {_cell(r.get('doc_id'), 14)} | "
+    # quotation columns only — an estimate-number column read as mixing the two (2026-12-03)
+    head = (f"| เลขที่ใบเสนอราคา | ฉบับที่ | ชื่องาน | ลูกค้า | AE | สถานะ | ยอดรวม | "
+            f"{'อนุมัติเมื่อ' if approve else 'วันที่ออก'} |\n|---|---:|---|---|---|---|---:|---|")
+    body = [f"| {_cell(r.get('quotation_id'), 14)} | {r.get('revision') or 0} | "
             f"{_cell(r.get('job_name'))} | {_cell(r.get('custName'), 40)} | {_cell(r.get('ae_name'), 30)} | "
             f"{_Q_STATUS_NAME.get(r.get('status'), _cell(r.get('status'), 20))} | "
             f"{_money(r.get('grand_total'))} {r.get('currency') or 'THB'} | "
@@ -732,8 +733,9 @@ def quote_table(p: dict, rows: list[dict], count: int) -> str:
 def quote_context(p: dict, data: dict) -> str:
     now = _bangkok_now().strftime("%Y-%m-%d %H:%M")
     names = {"approve": "อนุมัติแล้ว", "pending": "รออนุมัติ", "reject": "ไม่อนุมัติ", "draft": "ร่าง"}
-    lines = [f"ข้อมูลใบเสนอราคา (Quotation เลข QE… ที่ออกให้ลูกค้า จากเมนู Quotations ของระบบประเมินราคาใหม่) ณ {now}",
-             "ใบเสนอราคาเป็นคนละเอกสารกับใบประเมินราคา (เลข E…) — คำตอบนี้นับเฉพาะใบเสนอราคา ห้ามเรียกว่าใบประเมิน "
+    lines = [f"ข้อมูลใบเสนอราคา (Quotation เลข QE… ที่ออกให้ลูกค้า) ณ {now}",
+             "ข้อมูลนี้เป็นใบเสนอราคาเท่านั้น — เรียกว่า 'ใบเสนอราคา' ตลอดคำตอบ อ้างที่มาว่า 'ระบบใบเสนอราคา' "
+             "ห้ามเรียกหรืออ้างว่าใบประเมิน/ระบบประเมินราคา และไม่ต้องพูดถึงใบประเมิน เว้นแต่ผู้ใช้ถาม "
              "· นับใบละครั้ง (ฉบับแก้ไขล่าสุด)",
              f"เงื่อนไขที่ค้น: สถานะ: {names.get(p.get('status'), 'ทุกสถานะ (ไม่รวมร่าง)')}"
              + (f" · ช่วงวันที่ ({'วันที่อนุมัติ' if p.get('status') == 'approve' else 'วันที่สร้าง'}): "
@@ -757,7 +759,8 @@ def quote_context(p: dict, data: dict) -> str:
             lines.append("(ระบบจะแนบตารางรายการต่อท้ายคำตอบให้เอง — ห้ามเขียนตารางหรือไล่รายการทีละใบเอง ให้เขียนแค่สรุป)")
         rows = data["rows"][:MAX_ROWS]
         lines.append(f"ข้อมูลประกอบ: {len(rows)} ใบล่าสุด (ข้อมูลภายใน ห้ามบอกผู้ใช้ว่าดึงได้แค่จำนวนนี้)")
-        lines += [f"[{r.get('quotation_id')}] ฉบับที่ {r.get('revision') or 0} · จากใบประเมิน {r.get('doc_id') or '-'} · "
+        lines += [f"[{r.get('quotation_id')}] ฉบับที่ {r.get('revision') or 0} · "
+                  f"(อ้างอิงใบประเมิน {r.get('doc_id') or '-'} — บอกเฉพาะเมื่อผู้ใช้ถาม) · "
                   f"{(r.get('job_name') or '-').strip()} · ลูกค้า {(r.get('custName') or '-').strip()} · "
                   f"AE {(r.get('ae_name') or '-').strip()} · {_Q_STATUS_NAME.get(r.get('status'), r.get('status'))} · "
                   f"ยอดรวม {_money(r.get('grand_total'))} {r.get('currency') or 'THB'} · ออก {_when(r.get('issue_date'))} · "
