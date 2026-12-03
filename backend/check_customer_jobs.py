@@ -44,6 +44,75 @@ def _check_samples(rows):
     return out
 
 
+def _breakdown(k, rows, today):
+    """Where the 'no production record' jobs come from: J jobs vs numeric (26xxxxxx) ones,
+    how old their due dates are, and whether anything else in MI points at them."""
+    t = str(today)
+    kinds = {}
+    for r in rows:
+        kind = "J" if str(r["jobid"]).upper().startswith("J") else "num"
+        due = str(r.get("due1") or "")
+        if len(due) != 10:
+            age = "no due"
+        elif due >= t:
+            age = "due ahead"
+        else:
+            days = (today - __import__("datetime").date.fromisoformat(due)).days
+            age = "late <=30d" if days <= 30 else ("late 31-90d" if days <= 90 else "late >90d")
+        key = (kind, r.get("stage"))
+        kinds.setdefault(key, {}).setdefault(age, 0)
+        kinds[key][age] += 1
+    print("  by job kind / stage / due date:")
+    for (kind, stage), ages in sorted(kinds.items()):
+        print(f"    {kind:<3} {stage:<11} {sum(ages.values()):>4}  {dict(sorted(ages.items()))}")
+    with session() as s:
+        for kind, cond in (("num", "m.jobid NOT LIKE 'J%'"), ("J", "m.jobid LIKE 'J%'")):
+            q = s.run(f"""SELECT COUNT(*) AS n,
+                SUM(CASE WHEN ISNULL(m.parent_jobid, '') <> '' THEN 1 ELSE 0 END) AS is_child,
+                SUM(CASE WHEN EXISTS (SELECT 1 FROM mi.dbo.mi m2 WITH (NOLOCK) WHERE m2.parent_jobid = m.jobid)
+                    THEN 1 ELSE 0 END) AS has_child,
+                SUM(CASE WHEN EXISTS (SELECT 1 FROM mi.dbo.machine_planning p WITH (NOLOCK) WHERE p.jobid = m.jobid)
+                    THEN 1 ELSE 0 END) AS has_plan,
+                SUM(CASE WHEN EXISTS (SELECT 1 FROM mi.dbo.mi_delivery d WITH (NOLOCK) WHERE d.JobId = m.jobid)
+                    THEN 1 ELSE 0 END) AS has_delivery_request,
+                SUM(CASE WHEN EXISTS (SELECT 1 FROM mi.dbo.FG_Product_Pallet f WITH (NOLOCK) WHERE f.job_id = m.jobid)
+                    THEN 1 ELSE 0 END) AS has_fg_pallet,
+                SUM(CASE WHEN EXISTS (SELECT 1 FROM QC_MASTER.dbo.tb_qc_head h WITH (NOLOCK) WHERE h.job_id = m.jobid)
+                    THEN 1 ELSE 0 END) AS has_qc,
+                SUM(CASE WHEN EXISTS (SELECT 1 FROM mi.dbo.mi m3 WITH (NOLOCK) WHERE m3.custid = m.custid
+                    AND m3.job_name = m.job_name AND m3.jobid <> m.jobid AND m3.jobid LIKE 'J%') THEN 1 ELSE 0 END)
+                    AS same_name_j_job
+                {OPEN} AND (c.custName LIKE N'%{k}%' OR m.custid = '{k}' OR m.job_name LIKE N'%{k}%') AND {cond}""")[0]
+            print(f"  {kind} jobs, open: " + ", ".join(f"{a} {b}" for a, b in q.items()))
+        if not getattr(_breakdown, "cols_done", False):
+            _breakdown.cols_done = True
+            cols = s.run("""SELECT COLUMN_NAME FROM mi.INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = 'mi'
+                AND (COLUMN_NAME LIKE '%type%' OR COLUMN_NAME LIKE '%kind%' OR COLUMN_NAME LIKE '%group%'
+                     OR COLUMN_NAME LIKE '%cat%' OR COLUMN_NAME LIKE '%status%' OR COLUMN_NAME LIKE '%ref%'
+                     OR COLUMN_NAME LIKE '%source%' OR COLUMN_NAME LIKE '%order%' OR COLUMN_NAME LIKE '%sale%')""")
+            names = [c["COLUMN_NAME"] for c in cols]
+            print("  mi columns that may tell job kinds apart:", ", ".join(names) or "-")
+            # values only for code-like columns: no name / person columns, at most 20 distinct values
+            skip = ("name", "sale", "emp", "user", "contact", "by", "remark", "note", "addr", "tel", "mail")
+            for col in names:
+                if any(w in col.lower() for w in skip):
+                    continue
+                try:
+                    nd = s.run(f"SELECT COUNT(DISTINCT CONVERT(nvarchar(40), m.[{col}])) AS n {OPEN}")[0]["n"]
+                    if nd > 20:
+                        print(f"    {col}: {nd} distinct values (not listed)")
+                        continue
+                    parts = []
+                    for kind, cond in (("num", "m.jobid NOT LIKE 'J%'"), ("J", "m.jobid LIKE 'J%'")):
+                        vals = s.run(f"""SELECT TOP 4 LEFT(CONVERT(nvarchar(40), m.[{col}]), 20) AS v, COUNT(*) AS n
+                            {OPEN} AND {cond} GROUP BY LEFT(CONVERT(nvarchar(40), m.[{col}]), 20)
+                            ORDER BY COUNT(*) DESC""")
+                        parts.append(f"{kind}: " + ", ".join(f"{v['v']} ({v['n']})" for v in vals))
+                    print(f"    {col}: " + " | ".join(parts))
+                except Exception as e:
+                    print(f"    {col}: skipped ({type(e).__name__})")
+
+
 def main():
     keywords = sys.argv[1:]
     with session() as s:
@@ -70,6 +139,7 @@ def main():
               f"... {len(d['customers'])} in all" if len(d["customers"]) > 5 else "")
         for line in _check_samples(d["rows"]):
             print(line)
+        _breakdown(k, d["rows"], _bangkok_today())
 
 
 main()
