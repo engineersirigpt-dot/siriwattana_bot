@@ -238,6 +238,7 @@ def plan(question: str, previous: str = "") -> tuple[dict | None, dict]:
         # a check on the last answer ("…เลยหรอ") gets no table; anything else does
         p["full_list"] = factory.wants_all(question)
         p["show_list"] = p["full_list"] or factory.wants_list(question)
+        p["limit"] = None if p["full_list"] else factory.wants_top(question)
     return p, usage
 
 
@@ -362,8 +363,8 @@ def _base(p: dict) -> tuple[str, str]:
 def build_search(p: dict) -> tuple[str, str]:
     """(rows SQL, totals SQL) on the old system for a list question."""
     base, date_col = _base(p)
-    top = factory.FULL_MAX if p.get("full_list") else MAX_ROWS   # "ขอดูทั้งหมด" → every row for the table
-    rows_sql = f"SELECT TOP {top} {_ROW_COLS} {base} ORDER BY {date_col} DESC"
+    # every row for the table (owner, 2026-12-03); the model still sees MAX_ROWS of them
+    rows_sql = f"SELECT TOP {factory.FULL_MAX} {_ROW_COLS} {base} ORDER BY {date_col} DESC"
     totals_sql = (f"SELECT COUNT(*) AS n, SUM({_AMOUNT_THB}) AS total, "
                   f"SUM(CASE WHEN {_AMOUNT} > 0 THEN 1 ELSE 0 END) AS priced, "
                   f"SUM(CASE WHEN ISNULL(p.currency_no, 'THB') <> 'THB' THEN 1 ELSE 0 END) AS other_currency "
@@ -425,9 +426,8 @@ def _mi2_base(p: dict) -> tuple[str, str]:
 def build_mi2(p: dict) -> list[str]:
     """MI2's part of a list question: rows, totals, customer ids, by type, per customer, the five priciest."""
     base, date_col = _mi2_base(p)
-    top = factory.FULL_MAX if p.get("full_list") else MAX_ROWS
     return [
-        f"SELECT TOP {top} {_MI2_ROW_COLS} {base} ORDER BY {date_col} DESC",
+        f"SELECT TOP {factory.FULL_MAX} {_MI2_ROW_COLS} {base} ORDER BY {date_col} DESC",
         f"SELECT COUNT(*) AS n, SUM({_MI2_AMOUNT}) AS total, "
         f"SUM(CASE WHEN r.mid_total_ex_vat > 0 THEN 1 ELSE 0 END) AS priced {base}",
         f"SELECT DISTINCT r.customer_id {base}",
@@ -507,9 +507,8 @@ def _merge(p: dict, legacy: list[list[dict]] | None, mi2: list[list[dict]]) -> d
         cur["n"] += int(b.get("n") or 0)
         cur["total"] = _add(cur["total"], b.get("total"))
 
-    top = factory.FULL_MAX if p.get("full_list") else MAX_ROWS
     return {
-        "rows": _newest(p, list(l_rows) + list(m_rows), top),
+        "rows": _newest(p, list(l_rows) + list(m_rows), factory.FULL_MAX),
         "count": int(lt.get("n") or 0) + m_n,
         "total": _add(lt.get("total"), mt.get("total")),
         "priced": int(lt.get("priced") or 0) + int(mt.get("priced") or 0),
@@ -531,8 +530,8 @@ def search(p: dict) -> dict:
     if dated:
         # in case nothing is in that range: the newest matching ones instead of a bare "0"
         wide = dict(p, date_from=None, date_to=None, full_list=False)
-        legacy_sqls.append(build_search(wide)[0].replace(f"TOP {MAX_ROWS} ", "TOP 3 ", 1))
-        mi2_sqls.append(build_mi2(wide)[0].replace(f"TOP {MAX_ROWS} ", "TOP 3 ", 1))
+        legacy_sqls.append(build_search(wide)[0].replace(f"TOP {factory.FULL_MAX} ", "TOP 3 ", 1))
+        mi2_sqls.append(build_mi2(wide)[0].replace(f"TOP {factory.FULL_MAX} ", "TOP 3 ", 1))
     legacy, mi2 = _run_both(legacy_sqls, mi2_sqls)
     out = _merge(p, legacy, mi2)
     if not out["count"] and dated:
@@ -609,11 +608,12 @@ def _cell(v, width: int = 60) -> str:
 def list_table(p: dict, rows: list[dict], count: int, title: str | None = None) -> str:
     """A Markdown table of a list answer, built here rather than by the model:
     on prod the model wrote one without its |---| line and it showed as a
-    paragraph of bars (2026-11-18). 15 or fewer → all; more → the newest 10;
-    every row fetched when the user asked for everything (full_list)."""
+    paragraph of bars (2026-11-18). Every row fetched (owner, 2026-12-03: an
+    Excel of "135 งาน" held the 10 the table showed); fewer only when the user
+    asked for a number ("ขอ 10 งานล่าสุด")."""
     if not rows:
         return ""
-    shown = rows if count <= 15 or p.get("full_list") else rows[:10]
+    shown = rows[:p["limit"]] if p.get("limit") else rows
     approve = p.get("status") == "approve"
     head = (f"| เลขที่ | ชื่องาน | ลูกค้า | จำนวน | ราคา (ก่อน VAT) | {'อนุมัติเมื่อ' if approve else 'วันที่'} |\n"
             "|---|---|---|---:|---:|---|")
@@ -632,7 +632,7 @@ def list_table(p: dict, rows: list[dict], count: int, title: str | None = None) 
                     f"{_qty(qty)} | {price} | {_when(when)} |")
     if title is None and count > len(shown):
         title = f"รายการล่าสุด {len(shown):,} จากทั้งหมด {count:,} งาน"
-    elif title is None and p.get("full_list"):
+    elif title is None:
         title = f"รายการทั้งหมด {count:,} งาน"
     return (f"**{title}**\n\n" if title else "") + head + "\n" + "\n".join(body)
 
