@@ -118,6 +118,8 @@ def test_due_overdue_repair_and_qc_queries():
     assert "N'%ธกส --%'" in rows and "';" not in rows.split("N'%")[1]
     assert "NOT EXISTS (SELECT 1 FROM mi.dbo.mi_close_job" in rows and "GROUP BY m.due1" in by_day
     assert "m.job_name NOT LIKE N'%ยกเลิก%'" in rows      # renamed "ยกเลิก …" jobs are cancelled in practice
+    # estimates sit in mi beside jobs and are never closed: 543 of 667 "overdue" were estimates (2026-12-03)
+    assert "ISNULL(m.docType, '') <> 'est'" in rows and "ISNULL(m.docType, '') <> 'est'" in by_day
     rows, _ = fx.due_queries({"kind": "overdue"}, TODAY)
     # only due dates in the last 30 days: years-old due dates on recent jobs are data-entry noise
     assert "m.due1 >= '2026-10-19'" in rows and "m.due1 <= '2026-11-17'" in rows
@@ -151,13 +153,63 @@ def test_plan_is_cleaned_and_dates_anchor_on_bangkok_week():
 
 
 @pytest.mark.parametrize("q", ["สัปดาห์นี้มีงานต้องส่งกี่งาน", "งานไหนเลยกำหนดส่งบ้าง", "เครื่องไหนค้างซ่อมอยู่",
-                               "เดือนนี้ QC เจอปัญหาอะไรบ่อย"])
+                               "เดือนนี้ QC เจอปัญหาอะไรบ่อย", "งานของลูกค้า IMAGO ถึงไหนบ้าง",
+                               "ลูกค้าโชติวัฒน์มีงานค้างอะไรบ้าง", "งาน Weber ตอนนี้เป็นยังไง",
+                               "งานของบริษัทสยามยีเอส ถึงไหนแล้ว"])
 def test_ops_questions_reach_the_planner(q):
     assert fx.mentions_ops(q)
 
 
 def test_ordinary_questions_do_not():
     assert not fx.mentions_ops("สวัสดีครับ วันนี้อากาศดีไหม")
+    assert not fx.mentions_ops("ช่วยสรุปงานของฉันหน่อย")       # not every "งานของ…": each match is a planner call
+
+
+def test_customer_plan_needs_a_name_and_leaves_prices_alone(monkeypatch):
+    assert fx._clean_plan({"kind": "customer", "keyword": None}) is None
+    assert fx._clean_plan({"kind": "customer", "keyword": "3"}) is None       # a tiny keyword matches everything
+    assert fx._clean_plan({"kind": "customer", "keyword": "IMAGO"})["keyword"] == "IMAGO"
+    raw = json.dumps({"kind": "customer", "keyword": "AROMA"})
+    monkeypatch.setattr(fx, "_plan_cached", lambda q, prev, today: (raw, "{}"))
+    assert fx.plan("งานของลูกค้า AROMA ถึงไหนบ้าง")[0]["kind"] == "customer"
+    # an estimate question goes on to the priced-jobs lookup, whatever the planner said
+    assert fx.plan("งานของลูกค้า AROMA เคาะราคาแล้วกี่งาน")[0] is None
+
+
+def test_customer_query():
+    sql = fx.customer_query({"kind": "customer", "keyword": "IMAGO'; --"}, TODAY)
+    assert "c.custName LIKE N'%IMAGO --%'" in sql and "m.job_name LIKE N'%IMAGO --%'" in sql
+    assert f"SELECT TOP {fx.FULL_MAX} " in sql                     # every open job: the stage counts come from them
+    assert "NOT EXISTS (SELECT 1 FROM mi.dbo.mi_close_job" in sql and "m.job_name NOT LIKE N'%ยกเลิก%'" in sql
+    assert "ISNULL(k.canceled, 0) = 0" in sql and "fp.issue_status = 1" in sql
+    # production as in the single-job lookup: job, machine plan, handwork and packing time sheets
+    assert "header_jobid = m.jobid" in sql and "machine_planning" in sql
+    assert "Si_jobopen_man" in sql and "Si_jobopen_packing" in sql
+    assert "m.due1 < '2026-11-18'" in sql and "THEN 'shipped'" in sql and "'not_started'" in sql
+    assert "ISNULL(m.docType, '') <> 'est'" in sql      # 637 of สยามยีเอส's 932 "open jobs" were estimates
+    assert "ORDER BY CASE WHEN m.qty1 > 0 AND CASE WHEN ISNULL(x.delivered" in sql   # fully shipped ones last
+    assert fx.customer_query({"kind": "customer", "keyword": None}, TODAY) is None
+
+
+def test_customer_jobs_are_counted_by_stage(monkeypatch):
+    rows = [{"jobid": "J1", "custName": "IMAGO A ", "stage": "producing", "late": 1},
+            {"jobid": "J2", "custName": "IMAGO A", "stage": "shipped", "late": 0},
+            {"jobid": "J3", "custName": "IMAGO B", "stage": "producing", "late": 0}]
+
+    class S:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def run(self, sql):
+            return rows
+
+    monkeypatch.setattr(fx, "session", S)
+    d = fx.customer_jobs({"kind": "customer", "keyword": "IMAGO"}, TODAY)
+    assert d["count"] == 3 and d["stages"] == {"producing": 2, "shipped": 1} and d["late"] == 1
+    assert d["customers"] == [("IMAGO A", 2), ("IMAGO B", 1)] and d["capped"] is False
 
 
 # ── context text ────────────────────────────────────────────────────────────
@@ -181,6 +233,53 @@ def test_job_context_tells_the_whole_story():
     bare = fx.job_context(overview(plan=[], production=[], qc=[{}], pallets=[{}], checklists=[{}]))
     assert "แผนเครื่องจักร: ยังไม่มี" in bare and "บันทึกการผลิตจริง: ยังไม่มี" in bare and "QC: ยังไม่มีผลตรวจ" in bare
     assert "ไม่พบเลขงาน J99999999" in fx.job_context({"found": False, "job": "J99999999"})
+
+
+class FakeMI:
+    """A session that answers by the job number in the SQL."""
+    def __init__(self, masters, opened):
+        self.masters, self.opened, self.sql = masters, opened, []
+
+    def __call__(self):
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def run(self, sql):
+        self.sql.append(sql)
+        for job, master in self.masters.items():
+            if f"WHERE m.jobid = '{job}'" in sql:
+                return [master]
+            if f"m.jobid_rfqReference = '{job}'" in sql:
+                return [{"jobid": j} for j in self.opened.get(job, [])]
+        return []
+
+
+def test_an_estimate_number_leads_to_the_job_opened_from_it(monkeypatch):
+    est = dict(MASTER, jobid="26120037", docType="est")
+    job = dict(MASTER, jobid="J82602903", docType="job", est_ref="26120037")
+    mi = FakeMI({"26120037": est, "J82602903": job}, {"26120037": ["J82602903"]})
+    monkeypatch.setattr(fx, "session", mi)
+    o = fx.job_overview("26120037")
+    assert o["master"]["jobid"] == "J82602903" and o["from_est"] == {"est": "26120037", "jobs": ["J82602903"]}
+    assert not any("timesheet" in q and "'26120037'" in q for q in mi.sql)   # no job queries for the estimate
+    text = fx.job_context(o)
+    assert "ผู้ใช้ถามเลข 26120037 ซึ่งเป็นเลขประเมินราคา (เอกสาร est) ไม่ใช่เลขงานผลิต" in text
+    assert "เปิดเป็นงานผลิต J82602903 แล้ว" in text and "เปิดจากเลขประเมินราคา" not in text
+    # the job itself names its estimate
+    assert "เปิดจากเลขประเมินราคา: 26120037" in fx.job_context(overview(master=job))
+    # an estimate no job was opened from: no "late" / "not produced" story
+    mi = FakeMI({"26050258": dict(est, jobid="26050258")}, {})
+    monkeypatch.setattr(fx, "session", mi)
+    o = fx.job_overview("26050258")
+    assert o["found"] and o["jobs_opened"] == [] and "plan" not in o
+    text = fx.job_context(o)
+    assert "เลข 26050258 เป็นเลขประเมินราคา" in text and "ยังไม่ได้เปิดเป็นงานผลิต" in text
+    assert "แผนเครื่องจักร" not in text and "ปิดงานแล้ว" not in text
 
 
 def test_ops_contexts():
@@ -229,6 +328,28 @@ def test_ops_contexts():
     assert "- ชิ้นที่ไม่ผ่าน (พบข้อบกพร่องร้ายแรง major): 536 ชิ้น ใน 80 ครั้งที่ตรวจ" in qc
     assert "- ข้อบกพร่องเล็กน้อย (minor) ที่บันทึกไว้: 2,100 จุด — ไม่นับเป็นชิ้นไม่ผ่าน" in qc
     assert "ปกยับ: 78 ครั้ง" in qc and "- J52600854 (สมุด): ตรวจ 10 ครั้ง, ไม่ผ่าน 14 ชิ้น" in qc
+
+
+def test_customer_context():
+    p = {"kind": "customer", "keyword": "IMAGO", "show_list": True}
+    rows = [{"jobid": "J82602753", "job_name": "กล่อง", "custName": "IMAGO A", "qty1": 5000, "delivered": 2000,
+             "due1": "2026-11-10", "last_prod": dt.datetime(2026, 11, 9, 8, 0), "stage": "partial", "late": 1}]
+    text = fx.ops_context(p, {"rows": rows, "count": 45, "late": 3, "capped": False,
+                              "stages": {"not_started": 10, "producing": 20, "partial": 12, "shipped": 3},
+                              "customers": [("IMAGO A", 40), ("IMAGO B", 5)]}, today=TODAY)
+    assert 'งานที่ยังไม่ปิดของลูกค้า/แบรนด์ "IMAGO"' in text and "พบทั้งหมด: 45 งาน" in text
+    assert "คำค้นตรงกับลูกค้าหลายราย (ต้องบอกผู้ใช้): IMAGO A 40 งาน, IMAGO B 5 งาน" in text
+    # still to ship first: most open jobs are shipped and only wait to be closed (244 of 295, 2026-12-03)
+    assert ("- ยังส่งไม่ครบ: 42 งาน\n  - ยังไม่มีบันทึกการผลิต: 10 งาน\n  - เริ่มผลิตแล้ว ยังไม่ได้ส่ง: 20 งาน\n"
+            "  - ส่งแล้วบางส่วน: 12 งาน\n  - ในจำนวนนี้เลยกำหนดส่งแล้ว: 3 งาน\n"
+            "- ส่งครบแล้ว แต่ยังไม่ได้ปิดงานในระบบ MI: 3 งาน") in text
+    assert "ผลิตล่าสุด 2026-11-09 | กำหนดส่ง 2026-11-10 | สถานะ: ส่งแล้วบางส่วน (เลยกำหนด)" in text
+    assert "ระบบจะแนบตารางรายการต่อท้ายคำตอบให้เอง" in text
+    none = fx.ops_context(p, {"rows": [], "count": 0, "late": 0, "stages": {}, "customers": []}, today=TODAY)
+    assert "ชื่อที่ถามไม่ตรงกับชื่อในระบบ" in none and "สถานะ (" not in none
+    table = fx.ops_table(p, {"rows": rows * 20, "count": 45})
+    assert table.startswith("**รายการ 15 จากทั้งหมด 45**\n\n| เลขงาน | ชื่องาน | ลูกค้า | สั่ง | ส่งแล้ว | ผลิตล่าสุด |")
+    assert "| J82602753 | กล่อง | IMAGO A | 5,000 | 2,000 | 2026-11-09 | 2026-11-10 | ส่งแล้วบางส่วน · เลยกำหนด |" in table
 
 
 def test_qc_and_repair_ranges_end_today():
@@ -513,6 +634,8 @@ def test_a_question_about_many_jobs_is_not_a_follow_up(live):
     ("งานที่เลยกำหนดส่งมีกี่งาน", False),
     ("มีงานที่ต้องส่งพรุ่งนี้กี่งาน", False),
     ("สัปดาห์นี้งานไหนต้องส่งบ้าง", False),
+    ("งานของลูกค้า IMAGO ถึงไหนบ้าง", False),
+    ("ลูกค้าโชติวัฒน์มีงานค้างอะไรบ้าง", False),
 ])
 def test_follow_up_rule(q, follow):
     assert fx.looks_like_job_followup(q) is follow
@@ -524,6 +647,16 @@ def test_due_question_goes_through_the_planner(live):
     assert events[-1]["source"] == "factory" and set(live.plans) == {("สัปดาห์นี้มีงานต้องส่งกี่งาน", "")}
     assert "พบทั้งหมด: 0 งาน" in live.docs[0][0][0][1]
     assert live.saved[-1]["usage"]["cost_usd"] == pytest.approx(0.0051)
+
+
+def test_customer_question_right_after_a_job_is_not_about_that_job(live, monkeypatch):
+    live.history = [{"role": "user", "content": "J82601825 ส่งของไปกี่ชิ้นแล้ว"}, {"role": "assistant", "content": "…"}]
+    monkeypatch.setattr(fx, "plan", lambda q, previous="": live.plans.append((q, previous)) or (
+        {"kind": "customer", "keyword": "IMAGO", "show_list": True, "full_list": False}, {}))
+    monkeypatch.setattr(fx, "run_plan", lambda p: {"rows": [], "count": 0, "stages": {}, "late": 0, "customers": []})
+    events = stream("งานของลูกค้า IMAGO ถึงไหนบ้าง")
+    assert events[-1]["source"] == "factory" and live.jobs == []
+    assert 'งานที่ยังไม่ปิดของลูกค้า/แบรนด์ "IMAGO"' in live.docs[0][0][0][1]
 
 
 def test_not_a_lookup_goes_the_normal_way(live, monkeypatch):
