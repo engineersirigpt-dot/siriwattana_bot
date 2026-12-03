@@ -687,10 +687,13 @@ def test_prices_are_scoped_to_the_aes_team(monkeypatch):
 def test_an_ae_or_team_name_finds_their_estimates():
     # "ใบเสนอราคาของ AE … ที่อนุมัติแล้ว" found none: the name was matched to job and customer names only
     base, _ = pj._base({"status": "approve", "keyword": "สมชาย"})
-    assert "FROM ESTIMATE.dbo.vw_ae_sale_team v WITH (NOLOCK) WHERE v.emp_name LIKE N'%สมชาย%'" in base
+    assert "FROM ESTIMATE.dbo.vw_ae_sale_team v WITH (NOLOCK) WHERE (v.emp_name LIKE N'%สมชาย%')" in base
     assert "v.team_name LIKE N'%สมชาย%'" in base and "COLLATE DATABASE_DEFAULT" in base
     mi2, _ = pj._mi2_base({"status": "approve", "keyword": "สมชาย"})
-    assert "r.ae_emp_name LIKE N'%สมชาย%' OR r.ae_team_name LIKE N'%สมชาย%'" in mi2
+    assert "(r.ae_emp_name LIKE N'%สมชาย%') OR r.ae_team_name LIKE N'%สมชาย%'" in mi2
+    # a full name is matched word by word: MI may keep a title or other spacing (prod 2026-12-03)
+    full, _ = pj._base({"status": "approve", "keyword": "สุพัตรา เฮงจินดา"})
+    assert "(v.emp_name LIKE N'%สุพัตรา%' AND v.emp_name LIKE N'%เฮงจินดา%')" in full
     assert "AS ae_name" in pj.build_search({"status": "approve"})[0] and "r.ae_emp_name AS ae_name" in pj.build_mi2({})[0]
 
 

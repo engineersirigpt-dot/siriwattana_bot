@@ -374,6 +374,13 @@ _AMOUNT_FX = f"CASE WHEN {_AMOUNT} > 0 AND p.exchange_rate > 0 THEN {_AMOUNT} / 
 _EMP_RE = re.compile(r"\d{4,10}")
 
 
+def name_match(col: str, kw: str) -> str:
+    """A person's name matched word by word: "สุพัตรา เฮงจินดา" found nothing as one string
+    (MI may keep a title or another spacing, 2026-12-03) — every word must appear."""
+    words = [w for w in kw.split() if len(w) >= 2] or [kw]
+    return "(" + " AND ".join(f"{col} LIKE N'%{w}%'" for w in words) + ")"
+
+
 def _scope_sql(p: dict, col: str) -> list[str]:
     """The AEs whose estimates this user may see (p["sale_ids"]: None = every team) and,
     for "ของฉัน", the user alone (p["mine_emp"])."""
@@ -441,7 +448,7 @@ def _base(p: dict) -> tuple[str, str]:
         # an AE's or a sales team's name finds their estimates ("ใบเสนอราคาของ AE …" found none, 2026-12-03)
         where.append(f"(l.job_name LIKE N'%{kw}%' OR c.custName LIKE N'%{kw}%' OR l.customer_id = '{kw}' "
                      f"OR l.job_id = '{kw}' OR l.sale_id COLLATE DATABASE_DEFAULT IN (SELECT v.emp_id COLLATE "
-                     f"DATABASE_DEFAULT FROM {_AE_VIEW} v WITH (NOLOCK) WHERE v.emp_name LIKE N'%{kw}%' "
+                     f"DATABASE_DEFAULT FROM {_AE_VIEW} v WITH (NOLOCK) WHERE {name_match('v.emp_name', kw)} "
                      f"OR v.team_name LIKE N'%{kw}%'))")
     where += _scope_sql(p, "l.sale_id")
     base = (f"FROM {_LIST} l WITH (NOLOCK) LEFT JOIN mi.dbo.customer c WITH (NOLOCK) ON c.custID = l.customer_id "
@@ -509,7 +516,7 @@ def _mi2_base(p: dict) -> tuple[str, str]:
     kw = factory.safe_keyword(p.get("keyword"))
     if kw:
         where.append(f"(r.estimate_name LIKE N'%{kw}%' OR r.customer_name LIKE N'%{kw}%' "
-                     f"OR r.customer_id = '{kw}' OR r.doc_id = '{kw}' OR r.ae_emp_name LIKE N'%{kw}%' "
+                     f"OR r.customer_id = '{kw}' OR r.doc_id = '{kw}' OR {name_match('r.ae_emp_name', kw)} "
                      f"OR r.ae_team_name LIKE N'%{kw}%')")
     where += _scope_sql(p, "r.ae_emp_id")
     return f"FROM {_MI2_RFQ} r WITH (NOLOCK) WHERE {' AND '.join(where)}", date_col

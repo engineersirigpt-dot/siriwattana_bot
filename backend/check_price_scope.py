@@ -10,7 +10,7 @@ import time
 
 sys.stdout.reconfigure(encoding="utf-8")
 if "scope_for" not in globals():
-    from priced_jobs import _AE_VIEW, _SCOPES, _TEAM_HEADS, scope_for, search  # noqa: F401
+    from priced_jobs import _AE_VIEW, _SCOPES, _TEAM_HEADS, name_match, scope_for, search  # noqa: F401
 import factory as _factory  # noqa: E402
 
 NAME = _factory.safe_keyword(sys.argv[1] if len(sys.argv) > 1 else "ณัฐพร") or "ณัฐพร"
@@ -22,7 +22,7 @@ def main():
     with _factory.session() as s:
         head = s.run(f"SELECT TOP 1 manager_emp_id AS e FROM {_TEAM_HEADS} WITH (NOLOCK) "
                      "WHERE manager_emp_id IS NOT NULL ORDER BY team_id")
-        ae = s.run(f"SELECT TOP 1 emp_id AS e FROM {_AE_VIEW} WITH (NOLOCK) WHERE emp_name LIKE N'%{NAME}%'")
+        ae = s.run(f"SELECT TOP 1 emp_id AS e FROM {_AE_VIEW} WITH (NOLOCK) WHERE {name_match('emp_name', NAME)}")
     for label, emp in (("a team head", head[0]["e"] if head else None), ("the AE asked about", ae[0]["e"] if ae else None),
                        ("someone outside the teams", "0000000")):
         _SCOPES.clear()
