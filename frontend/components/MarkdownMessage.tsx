@@ -74,13 +74,13 @@ export function MarkdownMessage({ text: raw }: Props) {
               {children}
             </tr>
           ),
-          // wrap only between words; a short cell ("เสร็จสิ้น") on one line, a long one (a job
+          // wrap only between words; a short cell ("เสร็จสิ้น", a person's name) on one line, a long one (a job
           // name) in a readable width; a table wider than the box scrolls in it (2026-12-03)
           td: ({ children }) => {
             const n = cellText(children).length;
             return (
               <td style={{ overflowWrap: "normal", wordBreak: "normal" }}
-                  className={`px-3 py-2.5 align-top text-content2 ${n > 28 ? "min-w-[12rem]" : n <= 12 ? "whitespace-nowrap" : ""}`}>
+                  className={`px-3 py-2.5 align-top text-content2 ${n > 28 ? "min-w-[12rem]" : n <= 20 ? "whitespace-nowrap" : ""}`}>
                 {children}
               </td>
             );

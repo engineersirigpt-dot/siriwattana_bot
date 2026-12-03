@@ -82,7 +82,7 @@ function Markdown({ text, live = false }: { text: string; live?: boolean }) {
             const n = textOf(children).length;
             return (
               <td style={{ overflowWrap: "normal", wordBreak: "normal" }}
-                  className={`px-2.5 py-2 align-top text-content2 ${n > 28 ? "min-w-[12rem]" : n <= 12 ? "whitespace-nowrap" : ""}`}>
+                  className={`px-2.5 py-2 align-top text-content2 ${n > 28 ? "min-w-[12rem]" : n <= 20 ? "whitespace-nowrap" : ""}`}>
                 {children}
               </td>
             );
