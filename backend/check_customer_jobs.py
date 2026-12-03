@@ -96,15 +96,19 @@ def _doctype_overview(today):
             "docket": "EXISTS (SELECT 1 FROM mi.dbo.mi_delivery_docket_detail d WITH (NOLOCK) WHERE d.jobid = m.jobid)",
             "fg_pallet": "EXISTS (SELECT 1 FROM mi.dbo.FG_Product_Pallet f WITH (NOLOCK) WHERE f.job_id = m.jobid)",
             "delivery_request": "EXISTS (SELECT 1 FROM mi.dbo.mi_delivery d WITH (NOLOCK) WHERE d.JobId = m.jobid)",
-            "a_job_points_here": "EXISTS (SELECT 1 FROM mi.dbo.mi m2 WITH (NOLOCK) WHERE ISNULL(m2.docType, '') = 'job' "
-                                 "AND (CONVERT(nvarchar(40), m2.jobid_rfqReference) = m.jobid "
-                                 "OR CONVERT(nvarchar(40), m2.rfq_ref) = m.jobid))",
         }
         for t in ("est", "job"):
             base = f"{recent} AND ISNULL(m.docType, '') = '{t}'"
             total = _count(s, f"SELECT COUNT(*) AS n {base}")
             parts = [f"{name} {_count(s, f'SELECT COUNT(*) AS n {base} AND {expr}')}" for name, expr in checks.items()]
             print(f"  {t}: {total} rows — " + ", ".join(parts))
+        # does a J job point back at an est row? Looked up from the J side so the est id is a seek
+        # (the other way round scanned mi once per est row and did not finish on prod)
+        for col in ("jobid_rfqReference", "rfq_ref"):
+            n = _count(s, f"SELECT COUNT(*) AS n {recent} AND ISNULL(m.docType, '') = 'job' AND EXISTS "
+                          f"(SELECT 1 FROM mi.dbo.mi e WITH (NOLOCK) WHERE e.jobid = CONVERT(varchar(40), m.{col}) "
+                          "AND ISNULL(e.docType, '') = 'est')")
+            print(f"  J jobs whose {col} is an est row: {n}")
         # what a J job's reference columns hold (ids only)
         try:
             r = s.run(f"""SELECT TOP 5 m.jobid, CONVERT(nvarchar(40), m.jobid_rfqReference) AS ref1,
