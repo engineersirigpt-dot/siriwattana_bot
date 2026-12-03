@@ -67,14 +67,26 @@ function Markdown({ text, live = false }: { text: string; live?: boolean }) {
             <thead className="sticky top-0 z-[1] bg-purple-50 dark:bg-purple-900/40">{children}</thead>
           ),
           th: ({ children }) => (
-            <th className="border-b border-line px-3 py-2 text-left font-semibold text-purple-900 dark:text-purple-100 whitespace-nowrap">
+            <th className="border-b border-line px-2.5 py-2 text-left font-semibold text-purple-900 dark:text-purple-100 whitespace-nowrap">
               {children}
             </th>
           ),
           tr: ({ children }) => (
             <tr className="border-b border-line last:border-0 hover:bg-surface2/60">{children}</tr>
           ),
-          td: ({ children }) => <td className="px-3 py-2 align-top text-content2">{children}</td>,
+          // The answer box breaks long words anywhere (overflowWrap above); in a table cell
+          // that split "Sheet", "J12600161" and "27,100" mid-word (prod 2026-12-03). Cells
+          // wrap only between words; a short one ("เสร็จสิ้น") stays on one line, a long one
+          // (a job name) keeps a readable width. A table wider than the box scrolls in it.
+          td: ({ children }) => {
+            const n = textOf(children).length;
+            return (
+              <td style={{ overflowWrap: "normal", wordBreak: "normal" }}
+                  className={`px-2.5 py-2 align-top text-content2 ${n > 28 ? "min-w-[12rem]" : n <= 12 ? "whitespace-nowrap" : ""}`}>
+                {children}
+              </td>
+            );
+          },
           code: ({ className, children, ...rest }) =>
             !className ? (
               <code className="bg-surface3 text-purple-700 dark:text-purple-300 px-1.5 py-0.5 rounded text-[0.875em] font-mono" {...rest}>

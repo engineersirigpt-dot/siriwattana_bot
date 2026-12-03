@@ -2387,6 +2387,29 @@ def _is_factory_query(question: str, session_id: int | None = None, user: dict |
     return bool(_resolve_factory(question, session_id, user["id"])[0])
 
 
+_TABLE_START_RE = re.compile(r"\n\n(?:\*\*[^\n]*\*\*\n\n)?\|")
+
+
+def _typed_deltas(text: str, stopped: threading.Event | None = None):
+    """A finished lookup answer sent the way a model answer streams: the summary in
+    small pieces (about a second in all), then the code-built table in one piece.
+    One big delta with a 260-row table showed as a flash and then a lump (prod,
+    2026-12-03)."""
+    import time as _time
+
+    m = _TABLE_START_RE.search(text or "")
+    head, tail = (text[:m.start()], text[m.start():]) if m else (text or "", "")
+    step = max(6, len(head) // 60)
+    for i in range(0, len(head), step):
+        if stopped is not None and stopped.is_set():
+            yield head[i:]
+            break
+        yield head[i:i + step]
+        _time.sleep(0.015)
+    if tail:
+        yield tail
+
+
 def _try_factory_answer(
     user: dict, question: str, session_id: int | None, mode: str, request: Request
 ) -> dict | None:
@@ -4071,9 +4094,12 @@ async def chat_stream(
             # 3.5.35) Live MI job system (on .19): job status / production /
             #         delivery / QC, due dates, repairs. Non-streaming — one delta.
             if use_postgres_auth():
+                if _resolve_factory(question, session_id, user["id"])[0]:   # planner result is cached
+                    yield ev({"type": "status", "state": "mi_lookup"})
                 fa = _try_factory_answer(user, question, session_id, mode, request)
                 if fa is not None:
-                    yield ev({"type": "delta", "v": fa["answer"]})
+                    for piece in _typed_deltas(fa["answer"], stopped):
+                        yield ev({"type": "delta", "v": piece})
                     yield ev({
                         "type": "done", "source": fa["source"],
                         "session_id": fa["session_id"],
@@ -4104,9 +4130,12 @@ async def chat_stream(
             #        เท่าไหร่": fixed read-only queries on MI2_ESTIMATE, answered
             #        from that data. Non-streaming — emitted as one delta.
             if use_postgres_auth():
+                if _is_priced_jobs_query(question, session_id, user):
+                    yield ev({"type": "status", "state": "mi_lookup"})
                 pj = _try_priced_jobs_answer(user, question, session_id, mode, request)
                 if pj is not None:
-                    yield ev({"type": "delta", "v": pj["answer"]})
+                    for piece in _typed_deltas(pj["answer"], stopped):
+                        yield ev({"type": "delta", "v": piece})
                     yield ev({
                         "type": "done", "source": pj["source"],
                         "session_id": pj["session_id"],

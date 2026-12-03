@@ -6,7 +6,7 @@
 // as small ticked chips; a real elapsed-time counter shows on slow steps.
 
 import { useEffect, useState } from "react";
-import { Check, FileText, Globe, Image as ImageIcon, Link2, PenLine, Sigma } from "lucide-react";
+import { Check, Database, FileText, Globe, Image as ImageIcon, Link2, PenLine, Sigma } from "lucide-react";
 
 type Step = { now: string; done: string; icon: typeof Globe; slow?: boolean };
 
@@ -17,6 +17,8 @@ export const STEPS: Record<string, Step> = {
   agent_coding: { now: "กำลังวิเคราะห์ข้อมูลด้วย Python…", done: "วิเคราะห์ข้อมูลแล้ว", icon: Sigma, slow: true },
   agent_document: { now: "กำลังจัดทำเอกสารและตรวจไฟล์…", done: "ทำเอกสารแล้ว", icon: FileText, slow: true },
   agent_writing: { now: "กำลังเรียบเรียงคำตอบ…", done: "เรียบเรียงแล้ว", icon: PenLine },
+  // a lookup in the live MI system (jobs, production dashboard, repairs, QC, estimates)
+  mi_lookup: { now: "กำลังดึงข้อมูลจากระบบ MI…", done: "ใช้ข้อมูลจากระบบ MI", icon: Database },
 };
 
 // Not a live status — a saved agent answer with a source list (web search
@@ -40,6 +42,10 @@ export function stepsFromSource(source: string | undefined, text: string): strin
       return ["agent_coding"];
     case "document":
       return ["agent_document"];
+    case "factory":
+    case "factory_job":
+    case "priced_jobs":
+      return ["mi_lookup"];
     case "agent":
       return text.includes("**แหล่งอ้างอิง:**") ? ["web_sources"] : [];
     default:

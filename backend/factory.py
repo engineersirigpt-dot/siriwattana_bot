@@ -1003,18 +1003,21 @@ def _production_table(p: dict, data: dict) -> str:
     many_days = len(data.get("days") or []) > 1
     title = (f"**รายการ {len(shown):,} จากทั้งหมด {len(rows):,}**" if len(rows) > len(shown)
              else f"**รายการทั้งหมด {len(rows):,}**")
-    head = ("| " + ("วันที่ | " if many_days else "") + "แผนก | เครื่อง | เลขงาน | ชื่องาน | กะ | สถานะ | "
-            "เป้าหมาย | ผลิตได้ | เสีย | % | เริ่ม | อัปเดต |\n|"
-            + ("---|" if many_days else "") + "---|---|---|---|---|---|---:|---:|---:|---:|---|---|")
+    # what matters first — the chat box shows ~8 columns (prod 2026-12-03: 12 squeezed
+    # columns split every word); shift, time and department scroll in on the right
+    head = ("| " + ("วันที่ | " if many_days else "") + "เครื่อง | เลขงาน | ชื่องาน | สถานะ | เป้าหมาย | ผลิตได้ | % | "
+            "เสีย | กะ | เวลา | แผนก |\n|" + ("---|" if many_days else "")
+            + "---|---|---|---|---:|---:|---:|---:|---|---|---|")
     body = []
     for m in shown:
         pct = "⚠️ แผนน่าสงสัย" if m.get("suspect") else _pct(m.get("produced"), m.get("target"))
+        start_t, upd = _cell(m.get("startTime"), 8), _cell(m.get("updatedAt"), 8)
+        when = "-" if start_t == "-" else (start_t if upd in ("-", start_t) else f"{start_t}–{upd}")
         body.append("| " + (f"{m.get('date')} | " if many_days else "")
-                    + f"{_cell(m.get('dept'), 30)} | {_cell(m.get('machine') or m.get('machineId'), 30)} | "
-                    f"{_cell(m.get('jobNo'), 14)} | {_cell(m.get('jobName'))} | {_cell(m.get('shift'), 3)} | "
-                    f"{PROD_STATUS_TH.get(m.get('status'), _cell(m.get('status'), 20))} | {_n(m.get('target'))} | "
-                    f"{_n(m.get('produced'))} | {_n(m.get('waste'))} | {pct} | {_cell(m.get('startTime'), 8)} | "
-                    f"{_cell(m.get('updatedAt'), 8)} |")
+                    + f"{_cell(m.get('machine') or m.get('machineId'), 30)} | {_cell(m.get('jobNo'), 14)} | "
+                    f"{_cell(m.get('jobName'))} | {PROD_STATUS_TH.get(m.get('status'), _cell(m.get('status'), 20))} | "
+                    f"{_n(m.get('target'))} | {_n(m.get('produced'))} | {pct} | {_n(m.get('waste'))} | "
+                    f"{_cell(m.get('shift'), 3)} | {when} | {_cell(m.get('dept'), 30)} |")
     return title + "\n\n" + head + "\n" + "\n".join(body)
 
 

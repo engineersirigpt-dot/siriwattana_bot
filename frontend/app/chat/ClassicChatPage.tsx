@@ -289,6 +289,7 @@ export const AGENT_STATUS_LABELS: Record<string, string> = {
   agent_coding: "กำลังคำนวณ/วิเคราะห์ข้อมูลด้วย Python…",
   agent_document: "กำลังจัดทำเอกสารและตรวจไฟล์… (อาจใช้เวลา 1–2 นาที)",
   agent_writing: "กำลังเรียบเรียงคำตอบ…",
+  mi_lookup: "กำลังดึงข้อมูลจากระบบ MI…",
 };
 
 function isProofreading(msg: Msg | undefined): boolean {
