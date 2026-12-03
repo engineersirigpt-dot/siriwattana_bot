@@ -137,8 +137,9 @@ def test_search_reads_the_old_system_minus_what_mi2_owns():
         assert "N'%test%'" in sql and "N'%เทส%'" in sql and "N'%ทดสอบ%'" in sql
         # OPENQUERY takes no parameters: the keyword is reduced to safe characters
         assert "N'%AROMA DROP TABLE x--%'" in sql and "';" not in sql
-        # selling price only: the price table's cost columns are never read
-        for col in ("total_material", "total_print", "total_process", "marking", "profit_sharing", "sale_id"):
+        # selling price only: the price table's cost columns are never read (sale_id, the AE, is read
+        # since 2026-12-03: prices are scoped to the AE's team and estimates are found by AE name)
+        for col in ("total_material", "total_print", "total_process", "marking", "profit_sharing"):
             assert col not in sql, col
     assert rows_sql.startswith("SELECT TOP 1000 ")      # every row for the table (owner, 2026-12-03)
     assert "ORDER BY CASE WHEN x.qty = x.main_qty THEN 0 ELSE 1 END, x.qty" in rows_sql   # price at the main qty
@@ -395,11 +396,14 @@ def test_list_table_is_built_in_code():
     table = pj.list_table({"status": "approve"}, [named, ROW_V2], 661)
     lines = table.split("\n")
     assert lines[0] == "**รายการล่าสุด 2 จากทั้งหมด 661 งาน**" and lines[1] == ""
-    assert lines[2] == "| เลขที่ | ชื่องาน | ลูกค้า | จำนวน | ราคา (ก่อน VAT) | อนุมัติเมื่อ |"
-    assert lines[3] == "|---|---|---|---:|---:|---|"
-    assert lines[4] == ("| E26110464 | Box A / B | โชติวัฒน์อุตสาหกรรมการผลิต | 3,000 | 26,305.78 THB | "
+    assert lines[2] == "| เลขที่ | ชื่องาน | ลูกค้า | AE | จำนวน | ราคา (ก่อน VAT) | อนุมัติเมื่อ |"
+    assert lines[3] == "|---|---|---|---|---:|---:|---|"
+    assert lines[4] == ("| E26110464 | Box A / B | โชติวัฒน์อุตสาหกรรมการผลิต | - | 3,000 | 26,305.78 THB | "
                         "2026-11-18 11:25 |")
-    assert lines[5] == "| E26110334 | กล่อง Jaelek | ลูกค้าใหม่ | 500 | 25,832.50 THB | 2026-11-13 11:18 |"
+    assert lines[5] == "| E26110334 | กล่อง Jaelek | ลูกค้าใหม่ | - | 500 | 25,832.50 THB | 2026-11-13 11:18 |"
+    # the AE of each estimate (2026-12-03: AEs look for their own)
+    assert "| E26110464 | Box A | โชติวัฒน์อุตสาหกรรมการผลิต | สมชาย | 3,000 |" in pj.list_table(
+        {"status": "approve"}, [dict(ROW, job_name="Box A", ae_name="สมชาย")], 1)
     # every row fetched (owner, 2026-12-03: an Excel of "135 งาน" held only the 10 the table showed)
     many = pj.list_table({"status": "approve"}, [ROW] * 135, 135)
     assert many.count("| E26110464 |") == 135 and many.startswith("**รายการทั้งหมด 135 งาน**")
@@ -609,6 +613,121 @@ def test_admin_mode_holds_prices_for_admins(live, monkeypatch):
     assert live.queries == [] and live.contexts == []                # nothing read, no answer model
     events = stream("เดือนนี้มีใบเสนอราคาที่อนุมัติแล้วกี่ใบ")    # an admin still gets the answer
     assert events[-1]["source"] == "priced_jobs" and live.queries
+
+
+@pytest.mark.parametrize("q", ["ใบเสนอราคาเดือนนี้มีกี่ใบ", "RFQ ของลูกค้า IMAGO มีอะไรบ้าง", "QT เดือนนี้กี่ใบ",
+                               "ยอดขายเดือนนี้เท่าไร"])
+def test_the_ae_words_mean_approved(q, monkeypatch):
+    # AEs say "ใบเสนอราคา" / "RFQ" / "QT" for approved estimates (2026-12-03)
+    raw = json.dumps({"lookup": True, "status": "any", "date_from": None, "date_to": None, "keyword": None})
+    monkeypatch.setattr(pj, "_plan_cached", lambda question, previous, today: (raw, "{}"))
+    assert pj.mentions(q) and pj.plan(q)[0]["status"] == "approve"
+
+
+def test_a_status_word_still_wins_and_mine_and_sales_are_noticed(monkeypatch):
+    raw = json.dumps({"lookup": True, "status": "pending", "date_from": None, "date_to": None, "keyword": None})
+    monkeypatch.setattr(pj, "_plan_cached", lambda question, previous, today: (raw, "{}"))
+    got = pj.plan("ใบเสนอราคาของผมที่รออนุมัติ")[0]
+    assert got["status"] == "pending" and got["mine"] is True and got["asks_sales"] is False
+    assert pj.plan("ยอดขายทีมเราเดือนนี้")[0]["asks_sales"] is True
+    assert pj.plan("ยอดขายทีมเราเดือนนี้")[0]["mine"] is False          # "ทีมเรา" is the team, not just me
+
+
+class TeamMI:
+    """vw_team_sale (heads) and vw_ae_sale_team (AE → team) as the 2026-12-03 check found them."""
+    def __init__(self):
+        self.sql = []
+
+    def __call__(self):
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def run(self, sql):
+        self.sql.append(sql)
+        if "vw_team_sale" in sql:
+            return [{"team_id": 1}] if "'1111111'" in sql else []
+        if "WHERE emp_id = '2690028'" in sql:
+            return [{"team_id": 3, "team_name": "ทีม 3", "emp_name": "สมหญิง"}]
+        if "team_id IN (3)" in sql:
+            return [{"emp_id": "2690028"}, {"emp_id": "2650131"}, {"emp_id": None}]
+        return []
+
+
+def test_prices_are_scoped_to_the_aes_team(monkeypatch):
+    mi = TeamMI()
+    monkeypatch.setattr(pj.factory, "session", mi)
+    monkeypatch.setattr(pj, "_SCOPES", {})
+    assert pj.scope_for("2690028", "admin")["all"] and mi.sql == []          # admins: every team, no lookup
+    monkeypatch.setattr(pj, "PRICE_ALL_TEAMS_USERS", frozenset({"4444444"}))
+    assert pj.scope_for("4444444", "user")["all"]                             # listed heads
+    assert pj.scope_for("1111111", "user") == {"all": True, "why": "head"}     # a team's manager
+    aes = pj.scope_for("2690028", "user")
+    assert aes["member"] and aes["sale_ids"] == ("2650131", "2690028") and aes["teams"] == ["ทีม 3"]
+    asked = len(mi.sql)
+    assert pj.scope_for("2690028", "user") is aes and len(mi.sql) == asked    # cached
+    assert pj.scope_for("3333333", "user") == {"all": False, "member": False, "sale_ids": ()}   # IT, production…
+    assert pj.scope_for("staff", "user")["member"] is False
+    monkeypatch.setattr(pj, "PRICED_JOBS_SCOPE", "all")
+    assert pj.scope_for("3333333", "user")["all"]                             # the old rule, by switch
+    # in the SQL: the team's AEs, or nothing
+    base, _ = pj._base({"status": "approve", "sale_ids": ("2650131", "2690028")})
+    assert "l.sale_id IN ('2650131', '2690028')" in base
+    assert "1 = 0" in pj._base({"status": "approve", "sale_ids": ()})[0]
+    assert "r.ae_emp_id IN ('2690028')" in pj._mi2_base({"status": "approve", "sale_ids": ("2690028",)})[0]
+    assert "l.sale_id = '2690028'" in pj._base({"status": "approve", "sale_ids": None, "mine_emp": "2690028"})[0]
+    every = pj._base({"status": "approve"})[0]
+    assert "l.sale_id IN (" not in every and "l.sale_id =" not in every and "1 = 0" not in every   # all teams
+
+
+def test_an_ae_or_team_name_finds_their_estimates():
+    # "ใบเสนอราคาของ AE … ที่อนุมัติแล้ว" found none: the name was matched to job and customer names only
+    base, _ = pj._base({"status": "approve", "keyword": "สมชาย"})
+    assert "FROM ESTIMATE.dbo.vw_ae_sale_team v WITH (NOLOCK) WHERE v.emp_name LIKE N'%สมชาย%'" in base
+    assert "v.team_name LIKE N'%สมชาย%'" in base and "COLLATE DATABASE_DEFAULT" in base
+    mi2, _ = pj._mi2_base({"status": "approve", "keyword": "สมชาย"})
+    assert "r.ae_emp_name LIKE N'%สมชาย%' OR r.ae_team_name LIKE N'%สมชาย%'" in mi2
+    assert "AS ae_name" in pj.build_search({"status": "approve"})[0] and "r.ae_emp_name AS ae_name" in pj.build_mi2({})[0]
+
+
+def test_another_teams_estimate_is_not_shown(monkeypatch):
+    other = dict(ROW, sale_id="9999999")
+    monkeypatch.setattr(pj, "_run_both", lambda a, b: ([[other], [{"qty": 3000, "price_ex": 1}], []], [[], []]))
+    d = pj.lookup_doc("E26110464", None, ("2690028",))
+    assert d["denied"] and d["rows"] == [] and d["prices"] == []
+    text = pj.to_context({"doc_id": "E26110464"}, d)
+    assert "เป็นของทีมขายอื่น" in text and "26,305" not in text
+    assert not pj.lookup_doc("E26110464", None, ("9999999",)).get("denied")
+    assert not pj.lookup_doc("E26110464", None, None).get("denied")
+
+
+def test_someone_outside_the_sales_teams_sees_no_prices(live):
+    events = stream("เดือนนี้มีใบเสนอราคาที่อนุมัติแล้วกี่ใบ", user={"id": 9, "role": "user", "username": "staff"})
+    shown = "".join(e.get("v", "") for e in events if e["type"] == "delta")
+    assert events[-1]["source"] == "priced_jobs_noteam" and "ดูได้เฉพาะทีมขาย (AE)" in shown
+    assert live.queries == [] and live.contexts == []
+
+
+def test_an_ae_sees_their_team_and_their_own(live, monkeypatch):
+    import mi_auth
+
+    monkeypatch.setattr(mi_auth, "emp_id_for", lambda name: "2690028" if name == "nat" else None)
+    monkeypatch.setattr(pj, "scope_for", lambda emp, role: {
+        "all": False, "member": True, "emp_id": emp, "sale_ids": ("2650131", "2690028"), "teams": ["ทีม 3"]}
+        if emp == "2690028" else {"all": False, "member": False, "sale_ids": ()})
+    ae = {"id": 9, "role": "user", "username": "nat"}
+    stream("ยอดขายทีมเราเดือนนี้", user=ae)
+    assert live.queries[-1]["sale_ids"] == ("2650131", "2690028") and not live.queries[-1].get("mine_emp")
+    assert "ขอบเขตสิทธิ์: ผู้ใช้เป็น AE ทีม ทีม 3" in live.contexts[-1][0][0][1]
+    monkeypatch.setattr(pj, "plan", lambda q, previous="": (
+        {"doc_id": None, "quotation_id": None, "status": "approve", "date_from": None, "date_to": None,
+         "keyword": None, "mine": True}, {}))
+    stream("ใบเสนอราคาของผมเดือนนี้", user=ae)
+    assert live.queries[-1]["mine_emp"] == "2690028" and "เฉพาะใบที่ผู้ใช้เป็น AE เอง" in live.contexts[-1][0][0][1]
 
 
 def test_non_stream_chat_too(live):

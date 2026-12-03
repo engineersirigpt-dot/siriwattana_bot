@@ -25,6 +25,12 @@ from functools import lru_cache
 import factory
 
 PRICED_JOBS_MODE = os.getenv("PRICED_JOBS_MODE", "on").strip().lower()
+# Who sees which prices (AE feedback 2026-12-03, replaces "everyone sees all"): an AE sees
+# the estimates of their own sales team; team heads, admins and PRICE_ALL_TEAMS_USERS see
+# every team; everyone else sees none. PRICED_JOBS_SCOPE=all restores the old rule.
+PRICED_JOBS_SCOPE = os.getenv("PRICED_JOBS_SCOPE", "team").strip().lower()
+PRICE_ALL_TEAMS_USERS = frozenset(
+    u.strip() for u in os.getenv("PRICE_ALL_TEAMS_USERS", "").split(",") if u.strip())
 TEST_CUSTOMERS = tuple(
     c.strip() for c in os.getenv("PRICED_JOBS_TEST_CUSTOMERS", "").split(",") if c.strip()
 )
@@ -36,6 +42,8 @@ QUOTE_RE = re.compile(r"\bQE\d{7}\b", re.IGNORECASE)
 # to the (small) AI planner, which decides whether it really is a lookup.
 TRIGGER_RE = re.compile(
     r"เคาะราคา|เคาะแล้ว|ประเมินราคา|อนุมัติราคา|ราคา.{0,12}(อนุมัติ|ผ่านแล้ว)|"
+    # what the AEs call them (2026-12-03): "ใบเสนอราคา", "RFQ", "QT" — all meaning approved ones
+    r"เสนอราคา|ใบเสนอ|ออกราคา|\bqt\b|\bquote\b|ยอดขาย|ยอดเสนอ|"
     r"ใบประเมิน|ใบเสนอราคา|ใบขอราคา|\brfq\b|estimate|quotation|"
     r"\bE[BP]?\d{8}\b|\bQE\d{7}\b",
     re.IGNORECASE,
@@ -100,12 +108,15 @@ _PLAN_PROMPT = (
     "- คำถามที่ถามจำนวนหรือรายการของใบตามสถานะ (เช่น 'ตอนนี้มีใบประเมินราคารออนุมัติกี่ใบ', "
     "'มีงานที่ไม่อนุมัติราคากี่งาน', 'เดือนนี้เคาะราคาไปกี่งาน') → lookup=true เสมอ\n"
     "- 'เคาะราคาแล้ว', 'อนุมัติราคาแล้ว', 'ราคาผ่านแล้ว', 'งานใหม่ที่ได้ราคาแล้ว' → approve; "
+    "ทีม AE เรียกใบที่อนุมัติแล้วว่า 'ใบเสนอราคา', 'RFQ', 'QT', 'quotation', 'ใบเสนอ' และถาม 'ยอดขาย' "
+    "หมายถึงมูลค่าใบเหล่านี้ — ถ้าไม่ได้บอกสถานะอื่นให้ใช้ approve; "
     "'รอเคาะ', 'รออนุมัติ' → pending; 'ไม่ผ่าน', 'ตีกลับ', 'reject' → reject; "
     "ถามถึงใบเดียว (เลข E/QE) โดยไม่ระบุสถานะ → any\n"
     "- วันที่ (รวมวันสุดท้าย) ใช้ตามนี้: {anchors}. เดือน/วันที่ระบุเป็น พ.ศ. ให้ลบ 543. "
     "ถ้าไม่ได้ระบุช่วงเวลา ให้ date_from และ date_to เป็น null (= ล่าสุด)\n"
-    "- keyword: ชื่อลูกค้า แบรนด์ สินค้า ชื่องาน หรือทีม/AE ที่ผู้ใช้ต้องการกรอง (เช่น 'AROMA', 'ศรีวรรณ') "
-    "ไม่ใส่คำบอกสถานะหรือเวลาใน keyword ถ้าไม่มีให้ null\n"
+    "- keyword: ชื่อลูกค้า แบรนด์ สินค้า ชื่องาน ชื่อ AE หรือชื่อทีมขาย ที่ผู้ใช้ต้องการกรอง (เช่น 'AROMA', "
+    "'ของ AE สมชาย' → 'สมชาย') ไม่ใส่คำบอกสถานะหรือเวลาใน keyword · 'ของฉัน' 'ของผม' 'ทีมเรา' ไม่ต้องใส่ "
+    "keyword (ระบบรู้ว่าผู้ใช้เป็นใคร) ถ้าไม่มีให้ null\n"
     "- ถ้ามี 'คำถามก่อนหน้า' (อาจหลายข้อเรียงตามเวลา คั่นด้วย →) และคำถามนี้เป็นคำถามต่อเนื่อง "
     "(เช่น 'แล้วเดือนที่แล้วล่ะ', 'ของเดือนตุลาคมล่ะ', 'อันไหนแพงสุด', 'มีของลูกค้า X ไหม', 'มีเยอะขนาดนั้นเลยหรอ', "
     "'ขอเป็นตาราง') ให้ lookup=true และใช้เงื่อนไขล่าสุดในสายคำถามนั้น เว้นแต่คำถามนี้เปลี่ยน"
@@ -163,8 +174,14 @@ _STATUS_WORDS = [   # in this order: "ยังไม่อนุมัติ" i
     ("pending", re.compile(r"รอ(?:การ)?อนุมัติ|รอเคาะ|ยังไม่(?:ได้)?(?:อนุมัติ|เคาะ)|pending", re.IGNORECASE)),
     ("reject", re.compile(r"ไม่อนุมัติ|ตีกลับ|ไม่ผ่าน|reject", re.IGNORECASE)),
     ("draft", re.compile(r"ร่าง|draft", re.IGNORECASE)),
-    ("approve", re.compile(r"เคาะ|อนุมัติ|ผ่านแล้ว|approve", re.IGNORECASE)),
+    ("approve", re.compile(r"เคาะ|อนุมัติ|ผ่านแล้ว|approve|เสนอราคา|ใบเสนอ|\brfq\b|\bqt\b|quotation|ยอดขาย",
+                           re.IGNORECASE)),
 ]
+# the AEs' words for approved estimates (2026-12-03) — "any" becomes approve with them
+_AE_WORDS_RE = re.compile(r"เสนอราคา|ใบเสนอ|ออกราคา|\brfq\b|\bqt\b|\bquote|quotation|ยอดขาย|ยอดเสนอ", re.IGNORECASE)
+# "ของฉัน / ของผม": the user's own estimates; "ทีมเรา" is the team (their scope anyway)
+_MINE_RE = re.compile(r"ของ(?:ฉัน|ผม|หนู|ดิฉัน|ตัวเอง|กู)|ส่วนตัว|ที่(?:ฉัน|ผม|หนู|ดิฉัน)(?:ทำ|ขาย|ดูแล|เสนอ)")
+_SALES_RE = re.compile(r"ยอดขาย|ขายได้", re.IGNORECASE)
 _ASKS_DATA_RE = re.compile(r"กี่|เท่าไหร่|เท่าไร|อะไรบ้าง|รายการ|ขอดู|แสดง|ล่าสุด|ทั้งหมด|ตาราง|excel|ยอด|มูลค่า|"
                            r"มี(?:ไหม|มั้ย|บ้าง)|\blist\b", re.IGNORECASE)
 _NOT_DATA_RE = re.compile(r"วิธี|ยังไง|อย่างไร|ทำไง|คืออะไร|หมายถึง|หมายความ|ขั้นตอน|ตัวอย่าง|สูตร|แบบฟอร์ม|template|"
@@ -235,6 +252,12 @@ def plan(question: str, previous: str = "") -> tuple[dict | None, dict]:
             p["doc_id"] = doc.group(0).upper()
         if quote:
             p["quotation_id"] = quote.group(0).upper()
+        if (p.get("status") == "any" and not p.get("doc_id") and not p.get("quotation_id")
+                and _AE_WORDS_RE.search(question or "")
+                and not any(rx.search(question or "") for _, rx in _STATUS_WORDS[:3])):
+            p["status"] = "approve"          # "ใบเสนอราคา" / "RFQ" mean approved ones to the AEs
+        p["mine"] = bool(_MINE_RE.search(question or ""))
+        p["asks_sales"] = bool(_SALES_RE.search(question or ""))
         # a check on the last answer ("…เลยหรอ") gets no table; anything else does
         p["full_list"] = factory.wants_all(question)
         p["show_list"] = p["full_list"] or factory.wants_list(question)
@@ -329,8 +352,15 @@ _NOT_MI2 = (f"ISNULL(l.source_system, 'V1') <> 'V2' AND NOT EXISTS (SELECT 1 FRO
             "WHERE ISNULL(m2.is_deleted, 0) = 0 "
             "AND m2.doc_id COLLATE DATABASE_DEFAULT = l.job_id COLLATE DATABASE_DEFAULT)")
 
+# The AE of an estimate is its sale_id (an MI employee id, filled on every 2026 approval);
+# ESTIMATE.vw_ae_sale_team names them and their sales team (9 teams, 13,411 of 13,412 2026
+# approvals covered); MI2_CRM.vw_team_sale names each team's head (checked 2026-12-03).
+_AE_VIEW = "ESTIMATE.dbo.vw_ae_sale_team"
+_TEAM_HEADS = "MI2_CRM.dbo.vw_team_sale"
+_AE_NAME = (f"(SELECT TOP 1 v.emp_name FROM {_AE_VIEW} v WITH (NOLOCK) "
+            "WHERE v.emp_id COLLATE DATABASE_DEFAULT = l.sale_id COLLATE DATABASE_DEFAULT)")
 _LIST_COLS = ("l.job_id, l.job_name, l.customer_id, c.custName, l.est_type, l.status_id, l.source_system, "
-              "l.estimate_date, l.created, l.updated")
+              f"l.estimate_date, l.created, l.updated, l.sale_id, {_AE_NAME} AS ae_name")
 _ROW_COLS = f"{_LIST_COLS}, p.price_qty, p.price_ex, p.total_price, p.currency_no, p.exchange_rate, t.tiers"
 _AMOUNT = "p.price_ex"
 # total_price is in BAHT for every currency: a USD / EUR estimate keeps baht there and
@@ -339,6 +369,61 @@ _AMOUNT = "p.price_ex"
 # So export jobs are summed in baht too; their foreign amount is price ÷ rate.
 _AMOUNT_THB = f"CASE WHEN {_AMOUNT} > 0 THEN {_AMOUNT} END"
 _AMOUNT_FX = f"CASE WHEN {_AMOUNT} > 0 AND p.exchange_rate > 0 THEN {_AMOUNT} / p.exchange_rate END"
+
+
+_EMP_RE = re.compile(r"\d{4,10}")
+
+
+def _scope_sql(p: dict, col: str) -> list[str]:
+    """The AEs whose estimates this user may see (p["sale_ids"]: None = every team) and,
+    for "ของฉัน", the user alone (p["mine_emp"])."""
+    out = []
+    ids = p.get("sale_ids")
+    if ids is not None:
+        ids = [i for i in ids if _EMP_RE.fullmatch(str(i))]
+        out.append(f"{col} IN ({', '.join(repr(str(i)) for i in ids)})" if ids else "1 = 0")
+    if p.get("mine_emp") and _EMP_RE.fullmatch(str(p["mine_emp"])):
+        out.append(f"{col} = '{p['mine_emp']}'")
+    return out
+
+
+_SCOPES: dict[str, tuple[float, dict]] = {}
+
+
+def scope_for(emp_id: str | None, role: str | None) -> dict:
+    """Which estimates' prices this user may see. {"all": True} for admins, team heads
+    (vw_team_sale.manager_emp_id) and PRICE_ALL_TEAMS_USERS; an AE in vw_ae_sale_team gets
+    the employee ids of everyone in their team(s) — leavers included, so the team still
+    sees their estimates; anyone else nothing. Cached ten minutes per employee."""
+    if PRICED_JOBS_SCOPE == "all" or role == "admin":
+        return {"all": True, "why": "admin"}
+    emp = str(emp_id or "").strip()
+    if not _EMP_RE.fullmatch(emp):
+        return {"all": False, "member": False, "sale_ids": ()}
+    if emp in PRICE_ALL_TEAMS_USERS:
+        return {"all": True, "why": "listed"}
+    import time as _t
+
+    hit = _SCOPES.get(emp)
+    if hit and _t.time() - hit[0] < 600:
+        return hit[1]
+    with factory.session() as s:
+        if s.run(f"SELECT TOP 1 team_id FROM {_TEAM_HEADS} WITH (NOLOCK) WHERE manager_emp_id = '{emp}'"):
+            scope = {"all": True, "why": "head"}
+        else:
+            mine = s.run(f"SELECT team_id, team_name, emp_name FROM {_AE_VIEW} WITH (NOLOCK) WHERE emp_id = '{emp}'")
+            teams = sorted({int(r["team_id"]) for r in mine if r.get("team_id") is not None})
+            if not teams:
+                scope = {"all": False, "member": False, "sale_ids": ()}
+            else:
+                members = s.run(f"SELECT DISTINCT emp_id FROM {_AE_VIEW} WITH (NOLOCK) "
+                                f"WHERE team_id IN ({', '.join(map(str, teams))})")
+                ids = {str(r.get("emp_id") or "").strip() for r in members} | {emp}
+                scope = {"all": False, "member": True, "emp_id": emp,
+                         "sale_ids": tuple(sorted(i for i in ids if _EMP_RE.fullmatch(i))),
+                         "teams": sorted({(r.get("team_name") or "").strip() for r in mine} - {""})}
+    _SCOPES[emp] = (_t.time(), scope)
+    return scope
 
 
 def _base(p: dict) -> tuple[str, str]:
@@ -353,8 +438,12 @@ def _base(p: dict) -> tuple[str, str]:
         where.append(f"{date_col} < '{(p['date_to'] + dt.timedelta(days=1)).isoformat()}'")
     kw = factory.safe_keyword(p.get("keyword"))
     if kw:
+        # an AE's or a sales team's name finds their estimates ("ใบเสนอราคาของ AE …" found none, 2026-12-03)
         where.append(f"(l.job_name LIKE N'%{kw}%' OR c.custName LIKE N'%{kw}%' OR l.customer_id = '{kw}' "
-                     f"OR l.job_id = '{kw}')")
+                     f"OR l.job_id = '{kw}' OR l.sale_id COLLATE DATABASE_DEFAULT IN (SELECT v.emp_id COLLATE "
+                     f"DATABASE_DEFAULT FROM {_AE_VIEW} v WITH (NOLOCK) WHERE v.emp_name LIKE N'%{kw}%' "
+                     f"OR v.team_name LIKE N'%{kw}%'))")
+    where += _scope_sql(p, "l.sale_id")
     base = (f"FROM {_LIST} l WITH (NOLOCK) LEFT JOIN mi.dbo.customer c WITH (NOLOCK) ON c.custID = l.customer_id "
             f"{_PRICE_APPLY} WHERE {' AND '.join(where)}")
     return base, date_col
@@ -401,7 +490,8 @@ _MI2_TYPE = "CASE WHEN r.doc_id LIKE 'EB%' THEN 'book' WHEN r.doc_id LIKE 'EP%' 
 _MI2_ROW_COLS = (f"r.doc_id AS job_id, r.estimate_name AS job_name, r.customer_id, r.customer_name AS custName, "
                  f"{_MI2_TYPE} AS est_type, {_MI2_STATUS_ID} AS status_id, 'V2' AS source_system, "
                  "CAST(r.approved_at AS datetime) AS estimate_date, CAST(r.created_at AS datetime) AS created, "
-                 "CAST(r.updated_at AS datetime) AS updated, r.mid_qty, r.mid_total_ex_vat")
+                 "CAST(r.updated_at AS datetime) AS updated, r.mid_qty, r.mid_total_ex_vat, "
+                 "r.ae_emp_id AS sale_id, r.ae_emp_name AS ae_name")
 _MI2_AMOUNT = "CASE WHEN r.mid_total_ex_vat > 0 THEN r.mid_total_ex_vat END"
 
 
@@ -419,7 +509,9 @@ def _mi2_base(p: dict) -> tuple[str, str]:
     kw = factory.safe_keyword(p.get("keyword"))
     if kw:
         where.append(f"(r.estimate_name LIKE N'%{kw}%' OR r.customer_name LIKE N'%{kw}%' "
-                     f"OR r.customer_id = '{kw}' OR r.doc_id = '{kw}')")
+                     f"OR r.customer_id = '{kw}' OR r.doc_id = '{kw}' OR r.ae_emp_name LIKE N'%{kw}%' "
+                     f"OR r.ae_team_name LIKE N'%{kw}%')")
+    where += _scope_sql(p, "r.ae_emp_id")
     return f"FROM {_MI2_RFQ} r WITH (NOLOCK) WHERE {' AND '.join(where)}", date_col
 
 
@@ -541,7 +633,7 @@ def search(p: dict) -> dict:
     return out
 
 
-def lookup_doc(doc_id: str | None, quotation_id: str | None) -> dict:
+def lookup_doc(doc_id: str | None, quotation_id: str | None, sale_ids: tuple | None = None) -> dict:
     """One estimate (any status, test rows included — the user named it): from
     MI2 when MI2 holds it (its status there is the live one), else the old
     system's list entry; the old system's price per quantity and status history;
@@ -573,6 +665,10 @@ def lookup_doc(doc_id: str | None, quotation_id: str | None) -> dict:
     if detail:
         old = rows[0] if rows else {}
         rows = [dict(detail[0], credit_term_name=old.get("credit_term_name"))]
+    if sale_ids is not None and rows and str(rows[0].get("sale_id") or "").strip() not in sale_ids:
+        # another team's estimate: nothing of it is shown (2026-12-03)
+        return {"rows": [], "prices": [], "history": [], "detail": [], "quotes": [], "doc_id": doc_id,
+                "denied": True}
     return {"rows": rows, "prices": prices, "history": history, "detail": detail, "quotes": quotes,
             "doc_id": doc_id, "legacy_missing": legacy is None}
 
@@ -615,8 +711,8 @@ def list_table(p: dict, rows: list[dict], count: int, title: str | None = None) 
         return ""
     shown = rows[:p["limit"]] if p.get("limit") else rows
     approve = p.get("status") == "approve"
-    head = (f"| เลขที่ | ชื่องาน | ลูกค้า | จำนวน | ราคา (ก่อน VAT) | {'อนุมัติเมื่อ' if approve else 'วันที่'} |\n"
-            "|---|---|---|---:|---:|---|")
+    head = (f"| เลขที่ | ชื่องาน | ลูกค้า | AE | จำนวน | ราคา (ก่อน VAT) | {'อนุมัติเมื่อ' if approve else 'วันที่'} |\n"
+            "|---|---|---|---|---:|---:|---|")
     body = []
     for r in shown:
         ex, qty = r.get("price_ex"), r.get("price_qty")
@@ -629,7 +725,7 @@ def list_table(p: dict, rows: list[dict], count: int, title: str | None = None) 
                  if ex and float(ex) > 0 else "ยังไม่มีราคา")
         when = r.get("estimate_date") if approve else (r.get("updated") or r.get("created"))
         body.append(f"| {_cell(r.get('job_id'), 14)} | {_cell(r.get('job_name'))} | {_cell(r.get('custName'), 40)} | "
-                    f"{_qty(qty)} | {price} | {_when(when)} |")
+                    f"{_cell(r.get('ae_name'), 30)} | {_qty(qty)} | {price} | {_when(when)} |")
     if title is None and count > len(shown):
         title = f"รายการล่าสุด {len(shown):,} จากทั้งหมด {count:,} งาน"
     elif title is None:
@@ -676,7 +772,8 @@ def _row_text(r: dict) -> str:
     # into the answer as is (prod, 2026-11-18)
     return "\n".join([
         f"[{r.get('job_id')}] {(r.get('job_name') or '-').strip()}",   # no "ใบประเมิน": it wrapped the number column
-        f"  ลูกค้า: {(r.get('custName') or '-').strip()} ({r.get('customer_id') or '-'})",
+        f"  ลูกค้า: {(r.get('custName') or '-').strip()} ({r.get('customer_id') or '-'})"
+        f" · AE: {(r.get('ae_name') or '-').strip()}",
         f"  ประเภทงาน: {r.get('est_type') or '-'} · บันทึกใน: {system}",
         f"  สถานะ: {status}{approved}",
         f"  ราคา: {_price_text(r)}",
@@ -702,6 +799,9 @@ def to_context(p: dict, data: dict) -> str:
     if data.get("legacy_missing"):
         head = (f"ข้อมูลจากระบบประเมินราคาใหม่ MI2 เท่านั้น ณ {now} — อ่านฐานข้อมูลระบบประเมินราคาเดิมไม่ได้ "
                 "(อาจถูกปิดหรือย้ายไปแล้ว) ตัวเลขด้านล่างจึงไม่รวมใบจากระบบเดิม: ต้องบอกผู้ใช้ข้อนี้ในประโยคแรก\n")
+    if data.get("denied"):
+        return head + (f"ใบประเมินราคา {p.get('doc_id') or p.get('quotation_id')} เป็นของทีมขายอื่น — ผู้ใช้ดูได้เฉพาะใบของ"
+                       "ทีมตัวเอง: บอกผู้ใช้ตรง ๆ ว่าดูใบนี้ไม่ได้เพราะเป็นของทีมอื่น ห้ามบอกข้อมูลใด ๆ ของใบนี้")
     if "prices" in data:
         if not data["rows"]:
             return head + f"ไม่พบใบประเมินราคา {p.get('doc_id') or p.get('quotation_id')} ในระบบ"
@@ -739,6 +839,19 @@ def to_context(p: dict, data: dict) -> str:
                     f"ออก {_when(q.get('issue_date'))}, ใช้ได้ถึง {_when(q.get('expiry_date'))}" for q in data["quotes"]]
         return "\n".join(out)
     lines = [head, f"เงื่อนไขที่ค้น: {describe_filters(p)} (ไม่รวมรายการทดสอบ)"]
+    scope = p.get("scope") or {}
+    if p.get("mine_emp"):
+        lines.append("ขอบเขต: เฉพาะใบที่ผู้ใช้เป็น AE เอง")
+    elif scope and not scope.get("all"):
+        lines.append(f"ขอบเขตสิทธิ์: ผู้ใช้เป็น AE ทีม {', '.join(scope.get('teams') or ['-'])} — ตัวเลขทั้งหมดนับเฉพาะใบของ AE "
+                     f"ในทีมนี้ ({len(scope.get('sale_ids') or ())} คน) · ถ้าผู้ใช้ถามถึง AE หรือทีมอื่นแล้วไม่พบ ให้บอกว่า"
+                     "ดูได้เฉพาะของทีมตัวเอง")
+    if p.get("asks_sales"):
+        lines.append("(ผู้ใช้ถาม 'ยอดขาย' — ระบบมีเฉพาะมูลค่าตามใบเสนอราคาที่อนุมัติแล้ว (ราคาที่เสนอ) ไม่ใช่ยอดขายทาง"
+                     "บัญชีหรือใบแจ้งหนี้: บอกผู้ใช้สั้น ๆ ในคำตอบ)")
+    if not data["count"] and p.get("keyword"):
+        lines.append("(คำค้นนี้ค้นจาก ชื่องาน ชื่อลูกค้า เลขเอกสาร ชื่อ AE และชื่อทีมขาย — ถ้าไม่พบ ให้บอกตามนั้น "
+                     "และไม่ต้องแนะนำให้ขยายช่วงวันที่ เว้นแต่ข้อมูลบอกว่ามีใบนอกช่วงนี้)")
     if p.get("status") == "approve":
         lines.append("นิยาม (ยืนยันกับทีมแล้ว): 'เคาะราคาแล้ว' = ใบประเมินราคาที่หัวหน้าอนุมัติราคาแล้ว "
                      "(Approved ในระบบประเมินราคา) — ยังไม่ใช่งานที่ลูกค้าสั่ง")
