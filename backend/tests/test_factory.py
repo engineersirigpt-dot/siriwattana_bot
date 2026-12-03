@@ -159,51 +159,100 @@ def test_production_questions_reach_the_planner(q):
     assert fx.mentions_ops(q) and not fx.looks_like_job_followup(q)
 
 
-def test_production_queries():
-    today = dt.date(2026, 12, 3)
-    qs = fx.production_queries({"kind": "production", "keyword": "L444'; --"}, today)
-    assert set(qs) == {"actual", "actual_machines", "actual_jobs", "plan", "plan_machines", "plan_jobs"}   # today: both
-    a = qs["actual"]
-    assert "i.startTime >= '2026-12-03'" in a and "i.startTime < '2026-12-04'" in a
-    # the job as in the single-job lookup: job, machine plan, handwork, packing time sheets
-    assert "COALESCE(NULLIF(h.header_jobid, ''), mp.jobid, sm.JobID, sp.jobID)" in a
-    assert "Si_jobopen_man sm" in a and "Si_jobopen_packing sp" in a and "IS NOT NULL" in a
-    assert "mc.machine_name LIKE N'%L444 --%'" in a and "';" not in a.split("N'%")[1]
-    assert "pl.plan_date >= '2026-12-03'" in qs["plan"] and "pl.plan_date < '2026-12-04'" in qs["plan"]
-    # a past day: produced only · a later day: planned only
-    past = fx.production_queries({"kind": "production", "date_from": dt.date(2026, 12, 2)}, today)
-    assert set(past) == {"actual", "actual_machines", "actual_jobs"} and "i.startTime < '2026-12-03'" in past["actual"]
-    ahead = fx.production_queries({"kind": "production", "date_from": dt.date(2026, 12, 4)}, today)
-    assert set(ahead) == {"plan", "plan_machines", "plan_jobs"}
-    week = fx.production_queries({"kind": "production", "date_from": dt.date(2026, 11, 30),
-                                  "date_to": dt.date(2026, 12, 6)}, today)
-    assert "i.startTime < '2026-12-04'" in week["actual"] and "pl.plan_date >= '2026-12-03'" in week["plan"]
-    assert fx._clean_plan({"kind": "production"})["kind"] == "production"
+def _dash_day(day, shift=None):
+    """A day as the Production Dashboard API gives it (2026-12-03 shape)."""
+    rows = [
+        {"machine": "L444SP", "machineId": "3424", "status": "Running", "jobNo": "J12600162", "jobName": "Cedon Notebook",
+         "ae": "คุณเอ", "workers": ["ช่างบี"], "shift": 1, "target": 29000, "produced": 20000, "waste": 200,
+         "startTime": "08:42", "updatedAt": "12:49", "suspect": False, "part": ""},
+        {"machine": "L444SP", "machineId": "3424", "status": "NotStarted", "jobNo": "J12600164", "jobName": "Cedon Booklet",
+         "ae": "คุณเอ", "workers": [], "shift": 2, "target": 13200, "produced": 0, "waste": 0,
+         "startTime": "-", "updatedAt": "-", "suspect": False, "part": ""},
+        {"machine": "WEB 35K6", "machineId": "3816", "status": "Stop", "jobNo": "J52600593", "jobName": "Catalog",
+         "ae": "คุณซี", "workers": ["ช่างดี"], "shift": 1, "target": 213069, "produced": 0, "waste": 0,
+         "startTime": "12:34", "updatedAt": "12:57", "suspect": False, "part": ""},
+        {"machine": "LS440", "machineId": "3409", "status": "Finish", "jobNo": "J82602903", "jobName": "Tray",
+         "ae": "คุณอี", "workers": [], "shift": 1, "target": 5, "produced": 3000, "waste": 10,
+         "startTime": "08:00", "updatedAt": "09:00", "suspect": True, "part": ""}]
+    return {"date": day.isoformat(), "lastUpdate": "14:02:10",
+            "summary": {"machinesRunning": 1, "machinesStopped": 1, "machinesTotal": 3},
+            "departments": [{"id": "T35", "name": "Sheet", "machines": [dict(rows[0]), dict(rows[1]), dict(rows[3])]},
+                            {"id": "T34", "name": "Web", "machines": [dict(rows[2])]}],
+            "nonProduction": [{"machine": "L444APC", "hr": 8, "reasons": {"Breakdown": 8}}],
+            "alerts": [{"level": "red", "title": "เครื่องหยุด 1 เครื่อง", "detail": "WEB 35K6"},
+                       {"level": "green", "title": "เป้าหมายของเสียไม่เกิน 1.00%", "detail": "ปัจจุบัน <b>0.81%</b>"}],
+            "topWaste": [{"machine": "L444SP", "waste": 200}]}
 
 
-def test_production_answer():
+def test_production_reads_the_dashboard(monkeypatch):
+    # "เอามาตอบให้ตรง" (2026-12-03): production answers come from the MI Production Dashboard's own API
+    calls = []
+    monkeypatch.setattr(fx, "dashboard_day", lambda day, shift=None: calls.append((day, shift)) or _dash_day(day))
     today = dt.date(2026, 12, 3)
-    data = {"today": today, "actual_range": (today, today), "plan_range": (today, today), "actual_jobs": 2, "plan_jobs": 3,
-            "actual": [{"machine_name": "L444APC", "jobid": "J82602903", "job_name": "กล่อง", "custName": "IMAGO",
-                        "qty": 12000, "waste": 150, "first_start": dt.datetime(2026, 12, 3, 8, 5),
-                        "last_end": dt.datetime(2026, 12, 3, 11, 40)}],
-            "actual_machines": [{"machine_name": "L444APC", "jobs": 2, "qty": 15000, "waste": 200}],
-            "plan": [{"plan_date": "2026-12-03", "machine_name": "L444APC", "jobid": "J82602903", "job_name": "กล่อง",
-                      "custName": "IMAGO"}],
-            "plan_machines": [{"machine_name": "L444APC", "jobs": 3}]}
-    data["rows"] = data["actual"] + data["plan"]
-    p = {"kind": "production", "keyword": None, "show_list": True}
-    text = fx.ops_context(p, data, today=today)
-    assert "ผลิตจริงตามใบบันทึกการผลิต 2026-12-03 (ถึงเวลา" in text and "2 งาน บน 1 เครื่อง" in text
-    assert "- L444APC: 2 งาน · ยอดที่บันทึก 15,000 · เสีย 200" in text and "- L444APC: 3 งาน" in text
-    assert "ห้ามรวมยอดข้ามเครื่อง" in text and "ระบบจะแนบตารางรายการต่อท้ายคำตอบให้เอง" in text
-    table = fx.ops_table(p, data)
-    assert table.startswith("**ผลิตจริง 2026-12-03 · ทั้งหมด 1 รายการ**")
-    assert "| L444APC | J82602903 | กล่อง | IMAGO | 12,000 | 150 | 2026-12-03 08:05 | 2026-12-03 11:40 |" in table
-    assert "**แผนผลิต 2026-12-03 · ทั้งหมด 1 รายการ**" in table and "| 2026-12-03 | L444APC | J82602903 |" in table
-    empty = fx.ops_context(p, {"today": today, "actual_range": (today, today), "actual": [], "actual_machines": [],
-                               "actual_jobs": 0, "rows": []}, today=today)
-    assert "ยังไม่มีบันทึกการผลิตในช่วงนี้" in empty
+    d = fx.production({"kind": "production", "keyword": None, "status": "any"}, today)
+    assert calls == [(today, None)] and len(d["rows"]) == 4
+    # the summary is the sum of the rows; a "suspect" plan (target keyed too small) is left out of the plan total
+    assert d["total"]["planTotal"] == 29000 + 13200 + 213069 and d["total"]["producedTotal"] == 23000
+    assert d["status"] == {"Running": 1, "NotStarted": 1, "Stop": 1, "Finish": 1}
+    assert [a["title"] for a in d["alerts"]] == ["เครื่องหยุด 1 เครื่อง"]          # red/amber only
+    # a machine, a status, a shift, a week
+    one = fx.production({"kind": "production", "keyword": "L444", "status": "any"}, today)
+    assert [m["jobNo"] for m in one["rows"]] == ["J12600162", "J12600164"] and one["total"]["producedTotal"] == 20000
+    assert [n["machine"] for n in one["stopped_hours"]] == ["L444APC"]
+    stopped = fx.production({"kind": "production", "keyword": None, "status": "stopped"}, today)
+    assert [m["jobNo"] for m in stopped["rows"]] == ["J52600593"] and stopped["total"]["producedTotal"] == 23000
+    calls.clear()
+    fx.production({"kind": "production", "shift": "night", "date_from": dt.date(2026, 11, 30),
+                   "date_to": dt.date(2026, 12, 6)}, today)
+    assert len(calls) == 7 and calls[0] == (dt.date(2026, 11, 30), "night")
+    calls.clear()
+    long = fx.production({"kind": "production", "date_from": dt.date(2026, 11, 1), "date_to": dt.date(2026, 11, 30)}, today)
+    assert len(calls) == fx.PROD_MAX_DAYS and long["cut_days"] == 23
+    p = fx._clean_plan({"kind": "production", "status": "stopped", "shift": "night"})
+    assert (p["kind"], p["status"], p["shift"]) == ("production", "stopped", "night")
+    assert fx._clean_plan({"kind": "repairs", "status": "stopped"})["status"] == "any"
+
+
+def test_production_drops_names(monkeypatch):
+    # the operators (workers) and AE are named in the dashboard data — dropped on arrival
+    import io as _io
+    import json as _json
+
+    class R(_io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    seen = []
+    monkeypatch.setattr("urllib.request.urlopen",
+                        lambda url, timeout=0: seen.append(url) or R(_json.dumps(_dash_day(dt.date(2026, 12, 3))).encode()))
+    d = fx.dashboard_day(dt.date(2026, 12, 3), "day")
+    assert seen == [fx.DASHBOARD_URL + "?date=2026-12-03&shift=day"]
+    rows = [m for dep in d["departments"] for m in dep["machines"]]
+    assert rows and not any("workers" in m or "ae" in m for m in rows) and rows[0]["dept"] == "Sheet"
+
+
+def test_production_answer(monkeypatch):
+    monkeypatch.setattr(fx, "dashboard_day", lambda day, shift=None: _dash_day(day))
+    today = dt.date(2026, 12, 3)
+    p = {"kind": "production", "keyword": None, "status": "any", "show_list": True}
+    d = fx.production(p, today)
+    text = fx.ops_context(p, d, today=today)
+    assert "ข้อมูลเดียวกับหน้า Production Dashboard ของ MI" in text and "วันทำงานนับ 08:00 ถึง 08:00" in text
+    assert "- แผนการผลิตรวม: 255,269 ชิ้น\n- ผลิตได้รวม: 23,000 ชิ้น (9.01% ของแผน)" in text
+    assert "- เครื่องที่มีแผนวันนี้ 3 เครื่อง: กำลังผลิต 1 · หยุด 1" in text
+    assert "- กำลังผลิต: 1\n- หยุดเครื่อง: 1\n- ยังไม่เริ่ม: 1\n- เสร็จสิ้น: 1" in text
+    assert "- 2026-12-03 L444APC: 8 ชม. (Breakdown 8 ชม.)" in text and "- เครื่องหยุด 1 เครื่อง: WEB 35K6" in text
+    assert "คุณเอ" not in text and "ช่างบี" not in text
+    table = fx.ops_table(p, d)
+    assert table.startswith("**รายการทั้งหมด 4**\n\n| แผนก | เครื่อง | เลขงาน | ชื่องาน | กะ | สถานะ |")
+    assert "| Sheet | L444SP | J12600162 | Cedon Notebook | 1 | กำลังผลิต | 29,000 | 20,000 | 200 | 69.0% | 08:42 | 12:49 |" in table
+    assert "| ⚠️ แผนน่าสงสัย |" in table
+    week = fx.production(dict(p, date_from=dt.date(2026, 11, 30), date_to=dt.date(2026, 12, 1)), today)
+    assert fx.ops_table(p, week).split("\n")[2].startswith("| วันที่ | แผนก |")
+    assert "- 2026-11-30: แผน 255,269 · ผลิตได้ 23,000 (9.01%) · เสีย 210" in fx.ops_context(p, week, today=today)
 
 
 @pytest.mark.parametrize("q", ["สัปดาห์นี้มีงานต้องส่งกี่งาน", "งานไหนเลยกำหนดส่งบ้าง", "เครื่องไหนค้างซ่อมอยู่",
