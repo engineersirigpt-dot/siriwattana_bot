@@ -232,9 +232,14 @@ def job_queries(job: str) -> dict[str, str]:
     j = f"'{job}'"
     return {
         "master": f"""SELECT m.jobid, m.job_name, m.custid, c.custName, m.qty1, m.createDate, m.artworkDate, m.ok1,
-                m.printDate, m.due1, m.cancelJob, m.deleteJob, m.parent_jobid, m.rfq_mi2
+                m.printDate, m.due1, m.cancelJob, m.deleteJob, m.parent_jobid, m.rfq_mi2, m.docType,
+                CONVERT(varchar(40), m.jobid_rfqReference) AS est_ref
             FROM mi.dbo.mi m WITH (NOLOCK) LEFT JOIN mi.dbo.customer c WITH (NOLOCK) ON c.custID = m.custid
             WHERE m.jobid = {j}""",
+        # an 'est' row is the estimate a job is opened from; the job points back at it
+        "from_est": f"""SELECT TOP 5 m.jobid, m.createDate FROM mi.dbo.mi m WITH (NOLOCK)
+            WHERE m.jobid_rfqReference = {j} AND ISNULL(m.docType, '') <> 'est'
+            ORDER BY m.createDate DESC""",
         "closed": f"SELECT TOP 1 created, job_qty FROM mi.dbo.mi_close_job WITH (NOLOCK) WHERE job_id = {j} ORDER BY created DESC",
         "plan": f"""SELECT TOP 80 p.machine_id, mc.machine_name, p.plan_date
             FROM mi.dbo.machine_planning p WITH (NOLOCK)
@@ -302,10 +307,28 @@ def job_overview(job: str) -> dict:
             return {"found": False, "job": job}
         out["found"] = True
         out["master"] = master[0]
-        for key in ("closed", "plan", "production", "requests", "upcoming", "delivered", "pallets", "qc",
-                    "qc_problems", "checklists"):
-            out[key] = s.run(qs[key])
+        if is_estimate(master[0]):
+            # never planned, produced, shipped or closed (8,748 of them, 2026-12-03): follow the job instead
+            jobs = [r["jobid"] for r in s.run(qs["from_est"])]
+            out["jobs_opened"] = jobs
+        else:
+            for key in ("closed", "plan", "production", "requests", "upcoming", "delivered", "pallets", "qc",
+                        "qc_problems", "checklists"):
+                out[key] = s.run(qs[key])
+    if out.get("jobs_opened"):
+        job_o = job_overview(out["jobs_opened"][0])
+        if job_o.get("found") and not is_estimate(job_o["master"]):
+            job_o["from_est"] = {"est": job, "jobs": out["jobs_opened"]}
+            return job_o
     return out
+
+
+def is_estimate(master: dict) -> bool:
+    """mi keeps estimates beside jobs: docType 'est', the numeric ids (26120037). A job
+    (docType 'job', the J ids) is opened from one and points back at it (6,083 of 6,112
+    jobs in 480 days, 2026-12-03). An estimate is never planned, produced, shipped or
+    closed, so it is no open job."""
+    return str(master.get("docType") or "").strip().lower() == "est"
 
 
 # ── 4: due soon / overdue ───────────────────────────────────────────────────
@@ -338,7 +361,8 @@ def due_queries(p: dict, today: dt.date) -> tuple[str, str]:
     kw = safe_keyword(p.get("keyword"))
     d_from, d_to = effective_range(p, today)
     # Jobs renamed "ยกเลิก …" are cancelled in practice even when the cancel flag isn't set.
-    where = ["m.createDate >= DATEADD(day, -240, GETDATE())", "ISNULL(m.cancelJob, 0) = 0",
+    # docType 'est' = an estimate, not a job: 543 of 667 "overdue" were estimates (2026-12-03)
+    where = ["m.createDate >= DATEADD(day, -240, GETDATE())", "ISNULL(m.docType, '') <> 'est'", "ISNULL(m.cancelJob, 0) = 0",
              "ISNULL(m.deleteJob, 0) = 0", "LEN(m.due1) = 10", "m.job_name NOT LIKE N'%ยกเลิก%'",
              "NOT EXISTS (SELECT 1 FROM mi.dbo.mi_close_job c WITH (NOLOCK) WHERE c.job_id = m.jobid)",
              f"m.due1 >= '{_day(d_from)}'", f"m.due1 <= '{_day(d_to)}'"]
@@ -418,8 +442,8 @@ def customer_query(p: dict, today: dt.date) -> str | None:
                         UNION SELECT header_id FROM mi.dbo.timesheet_header WITH (NOLOCK)
                               WHERE packing_plan_id IN (SELECT id FROM mi.dbo.Si_jobopen_packing WITH (NOLOCK)
                                                         WHERE jobID = m.jobid))) pr
-        WHERE m.createDate >= DATEADD(day, -240, GETDATE()) AND ISNULL(m.cancelJob, 0) = 0
-          AND ISNULL(m.deleteJob, 0) = 0 AND m.job_name NOT LIKE N'%ยกเลิก%'
+        WHERE m.createDate >= DATEADD(day, -240, GETDATE()) AND ISNULL(m.docType, '') <> 'est'
+          AND ISNULL(m.cancelJob, 0) = 0 AND ISNULL(m.deleteJob, 0) = 0 AND m.job_name NOT LIKE N'%ยกเลิก%'
           AND NOT EXISTS (SELECT 1 FROM mi.dbo.mi_close_job z WITH (NOLOCK) WHERE z.job_id = m.jobid)
           AND (c.custName LIKE N'%{kw}%' OR m.custid = '{kw}' OR m.job_name LIKE N'%{kw}%')
         ORDER BY CASE WHEN LEN(m.due1) = 10 THEN m.due1 ELSE '9999' END, m.jobid"""
@@ -656,14 +680,31 @@ def job_context(o: dict) -> str:
     if not o.get("found"):
         return f"{_head()}\nไม่พบเลขงาน {o.get('job') or ''} ในระบบงาน MI"
     m = o["master"]
+    if is_estimate(m):
+        return "\n".join([
+            _head(),
+            f"เลข {m.get('jobid')} เป็นเลขประเมินราคา (เอกสาร est ในระบบ MI) ไม่ใช่เลขงานผลิต และยังไม่ได้เปิดเป็นงานผลิต "
+            "— จึงไม่มีแผนเครื่อง การผลิต หรือการส่งของ (ต้องบอกผู้ใช้เรื่องนี้ ห้ามตอบว่างานล่าช้าหรือยังไม่ได้ผลิต)",
+            f"ชื่อ: {m.get('job_name') or '-'}", f"ลูกค้า: {m.get('custName') or '-'} ({m.get('custid') or '-'})",
+            f"จำนวน: {_n(m.get('qty1') or 0)}", f"วันที่สร้าง: {_when(m.get('createDate'))}",
+            f"วันกำหนดส่งที่ระบุไว้: {m.get('due1') or '-'}"])
     qty = m.get("qty1") or 0
-    out = [_head(), f"เลขงาน: {m.get('jobid')}", f"ชื่องาน: {m.get('job_name') or '-'}",
+    out = [_head()]
+    est = o.get("from_est")
+    if est:
+        others = [j for j in est["jobs"] if j != m.get("jobid")]
+        out.append(f"ผู้ใช้ถามเลข {est['est']} ซึ่งเป็นเลขประเมินราคา (เอกสาร est) ไม่ใช่เลขงานผลิต — เลขนี้เปิดเป็นงานผลิต "
+                   f"{m.get('jobid')} แล้ว ข้อมูลด้านล่างเป็นของงาน {m.get('jobid')} (ต้องบอกผู้ใช้เรื่องนี้)"
+                   + (f" · เปิดเป็นงานอื่นด้วย: {', '.join(others)}" if others else ""))
+    out += [f"เลขงาน: {m.get('jobid')}", f"ชื่องาน: {m.get('job_name') or '-'}",
            f"ลูกค้า: {m.get('custName') or '-'} ({m.get('custid') or '-'})", f"จำนวนสั่งผลิต: {_n(qty)}",
            f"วันเปิดงาน: {_when(m.get('createDate'))}", f"วันได้อาร์ตเวิร์ก: {m.get('artworkDate') or '-'}",
            f"วัน OK งาน: {m.get('ok1') or '-'}", f"วันกำหนดพิมพ์: {m.get('printDate') or '-'}",
            f"วันกำหนดส่งลูกค้า: {m.get('due1') or '-'}"]
     if m.get("rfq_mi2"):
         out.append(f"เปิดจากใบประเมินราคา: {m['rfq_mi2']}")
+    elif m.get("est_ref") and not est:
+        out.append(f"เปิดจากเลขประเมินราคา: {m['est_ref']}")
     if "ยกเลิก" in str(m.get("job_name") or "") and not m.get("cancelJob"):
         out.append("หมายเหตุจากชื่องาน: ชื่องานมีคำว่า 'ยกเลิก' — น่าจะเป็นงานที่ยกเลิกแล้ว แม้ระบบยังไม่ได้ติ๊กยกเลิก")
     if m.get("cancelJob"):

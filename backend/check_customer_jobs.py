@@ -21,7 +21,7 @@ if "customer_jobs" not in globals():
 
 OPEN = """FROM mi.dbo.mi m WITH (NOLOCK)
     LEFT JOIN mi.dbo.customer c WITH (NOLOCK) ON c.custID = m.custid
-    WHERE m.createDate >= DATEADD(day, -240, GETDATE()) AND ISNULL(m.cancelJob, 0) = 0
+    WHERE m.createDate >= DATEADD(day, -240, GETDATE()) AND ISNULL(m.docType, '') <> 'est' AND ISNULL(m.cancelJob, 0) = 0
       AND ISNULL(m.deleteJob, 0) = 0 AND m.job_name NOT LIKE N'%ยกเลิก%'
       AND NOT EXISTS (SELECT 1 FROM mi.dbo.mi_close_job z WITH (NOLOCK) WHERE z.job_id = m.jobid)"""
 
@@ -117,8 +117,19 @@ def _doctype_overview(today):
                          OR ISNULL(CONVERT(nvarchar(40), m.rfq_ref), '') <> '')
                     ORDER BY m.createDate DESC""")
             print("  J jobs' references: " + "; ".join(f"{x['jobid']} -> {x['ref1']} / {x['ref2']}" for x in r))
+            est_ids = [r[0]["ref1"]] if r and r[0].get("ref1") else []
         except Exception as e:
             print(f"  J jobs' references: error {str(e)[:60]}")
+            est_ids = []
+    # asking about an estimate number: the bot follows the job opened from it
+    for est_id in est_ids + ["26050258"]:
+        t0 = time.time()
+        try:
+            o = job_overview(est_id)
+            print(f"  ask {est_id}: answered about {(o.get('master') or {}).get('jobid')} · from_est {o.get('from_est')} · "
+                  f"jobs_opened {o.get('jobs_opened')} · {time.time() - t0:.1f} s")
+        except Exception as e:
+            print(f"  ask {est_id}: error {str(e)[:60]}")
     # what the due / overdue lookups count today, and how much of it is 'est'
     monday = today - _dt.timedelta(days=today.weekday())
     for label, p in (("overdue (last 30 days)", {"kind": "overdue", "keyword": None}),

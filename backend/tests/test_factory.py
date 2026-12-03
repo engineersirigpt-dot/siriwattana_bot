@@ -118,6 +118,8 @@ def test_due_overdue_repair_and_qc_queries():
     assert "N'%ธกส --%'" in rows and "';" not in rows.split("N'%")[1]
     assert "NOT EXISTS (SELECT 1 FROM mi.dbo.mi_close_job" in rows and "GROUP BY m.due1" in by_day
     assert "m.job_name NOT LIKE N'%ยกเลิก%'" in rows      # renamed "ยกเลิก …" jobs are cancelled in practice
+    # estimates sit in mi beside jobs and are never closed: 543 of 667 "overdue" were estimates (2026-12-03)
+    assert "ISNULL(m.docType, '') <> 'est'" in rows and "ISNULL(m.docType, '') <> 'est'" in by_day
     rows, _ = fx.due_queries({"kind": "overdue"}, TODAY)
     # only due dates in the last 30 days: years-old due dates on recent jobs are data-entry noise
     assert "m.due1 >= '2026-10-19'" in rows and "m.due1 <= '2026-11-17'" in rows
@@ -184,6 +186,7 @@ def test_customer_query():
     assert "header_jobid = m.jobid" in sql and "machine_planning" in sql
     assert "Si_jobopen_man" in sql and "Si_jobopen_packing" in sql
     assert "m.due1 < '2026-11-18'" in sql and "THEN 'shipped'" in sql and "'not_started'" in sql
+    assert "ISNULL(m.docType, '') <> 'est'" in sql      # 637 of สยามยีเอส's 932 "open jobs" were estimates
     assert fx.customer_query({"kind": "customer", "keyword": None}, TODAY) is None
 
 
@@ -229,6 +232,53 @@ def test_job_context_tells_the_whole_story():
     bare = fx.job_context(overview(plan=[], production=[], qc=[{}], pallets=[{}], checklists=[{}]))
     assert "แผนเครื่องจักร: ยังไม่มี" in bare and "บันทึกการผลิตจริง: ยังไม่มี" in bare and "QC: ยังไม่มีผลตรวจ" in bare
     assert "ไม่พบเลขงาน J99999999" in fx.job_context({"found": False, "job": "J99999999"})
+
+
+class FakeMI:
+    """A session that answers by the job number in the SQL."""
+    def __init__(self, masters, opened):
+        self.masters, self.opened, self.sql = masters, opened, []
+
+    def __call__(self):
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def run(self, sql):
+        self.sql.append(sql)
+        for job, master in self.masters.items():
+            if f"WHERE m.jobid = '{job}'" in sql:
+                return [master]
+            if f"m.jobid_rfqReference = '{job}'" in sql:
+                return [{"jobid": j} for j in self.opened.get(job, [])]
+        return []
+
+
+def test_an_estimate_number_leads_to_the_job_opened_from_it(monkeypatch):
+    est = dict(MASTER, jobid="26120037", docType="est")
+    job = dict(MASTER, jobid="J82602903", docType="job", est_ref="26120037")
+    mi = FakeMI({"26120037": est, "J82602903": job}, {"26120037": ["J82602903"]})
+    monkeypatch.setattr(fx, "session", mi)
+    o = fx.job_overview("26120037")
+    assert o["master"]["jobid"] == "J82602903" and o["from_est"] == {"est": "26120037", "jobs": ["J82602903"]}
+    assert not any("timesheet" in q and "'26120037'" in q for q in mi.sql)   # no job queries for the estimate
+    text = fx.job_context(o)
+    assert "ผู้ใช้ถามเลข 26120037 ซึ่งเป็นเลขประเมินราคา (เอกสาร est) ไม่ใช่เลขงานผลิต" in text
+    assert "เปิดเป็นงานผลิต J82602903 แล้ว" in text and "เปิดจากเลขประเมินราคา" not in text
+    # the job itself names its estimate
+    assert "เปิดจากเลขประเมินราคา: 26120037" in fx.job_context(overview(master=job))
+    # an estimate no job was opened from: no "late" / "not produced" story
+    mi = FakeMI({"26050258": dict(est, jobid="26050258")}, {})
+    monkeypatch.setattr(fx, "session", mi)
+    o = fx.job_overview("26050258")
+    assert o["found"] and o["jobs_opened"] == [] and "plan" not in o
+    text = fx.job_context(o)
+    assert "เลข 26050258 เป็นเลขประเมินราคา" in text and "ยังไม่ได้เปิดเป็นงานผลิต" in text
+    assert "แผนเครื่องจักร" not in text and "ปิดงานแล้ว" not in text
 
 
 def test_ops_contexts():
