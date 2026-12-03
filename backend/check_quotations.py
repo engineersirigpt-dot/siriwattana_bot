@@ -64,3 +64,16 @@ with factory.session() as s:
                           AND CONVERT(varchar(7), q.[{date}], 120) = '{month}'
                           AND {pj.name_match('r.ae_emp_name', NAME)}""")
                     print(f"  {month}: quotations of the AE asked about (all statuses): {got[0]['n'] if got else '?'}")
+
+# the bot's own quotation query (after deploy): approved quotations of the AE asked about
+if hasattr(pj, "search_quotations"):
+    import datetime as _dt
+
+    for first, last in ((_dt.date(2026, 11, 1), _dt.date(2026, 11, 30)), (_dt.date(2026, 12, 1), _dt.date(2026, 12, 31))):
+        try:
+            d = pj.search_quotations({"status": "approve", "date_from": first, "date_to": last, "keyword": NAME,
+                                      "sale_ids": None})
+            print(f"\nbot query, approved quotations of '{NAME}' {first:%Y-%m}: {d['count']} · "
+                  + ", ".join(str(r.get("quotation_id")) for r in d["rows"][:10]))
+        except Exception as e:
+            print(f"\nbot query {first:%Y-%m}: ERROR {str(e)[:150]}")

@@ -108,8 +108,8 @@ _PLAN_PROMPT = (
     "- คำถามที่ถามจำนวนหรือรายการของใบตามสถานะ (เช่น 'ตอนนี้มีใบประเมินราคารออนุมัติกี่ใบ', "
     "'มีงานที่ไม่อนุมัติราคากี่งาน', 'เดือนนี้เคาะราคาไปกี่งาน') → lookup=true เสมอ\n"
     "- 'เคาะราคาแล้ว', 'อนุมัติราคาแล้ว', 'ราคาผ่านแล้ว', 'งานใหม่ที่ได้ราคาแล้ว' → approve; "
-    "ทีม AE เรียกใบที่อนุมัติแล้วว่า 'ใบเสนอราคา', 'RFQ', 'QT', 'quotation', 'ใบเสนอ' และถาม 'ยอดขาย' "
-    "หมายถึงมูลค่าใบเหล่านี้ — ถ้าไม่ได้บอกสถานะอื่นให้ใช้ approve; "
+    "'ใบเสนอราคา' 'quotation' 'QT' (เลข QE…) กับ 'ใบประเมินราคา' 'RFQ' (เลข E…) เป็นคนละเอกสาร — ระบบแยกให้เอง "
+    "ทีม AE ต้องการเฉพาะใบที่อนุมัติแล้ว: ถ้าไม่ได้บอกสถานะอื่นให้ใช้ approve; "
     "'รอเคาะ', 'รออนุมัติ' → pending; 'ไม่ผ่าน', 'ตีกลับ', 'reject' → reject; "
     "ถามถึงใบเดียว (เลข E/QE) โดยไม่ระบุสถานะ → any\n"
     "- วันที่ (รวมวันสุดท้าย) ใช้ตามนี้: {anchors}. เดือน/วันที่ระบุเป็น พ.ศ. ให้ลบ 543. "
@@ -179,6 +179,24 @@ _STATUS_WORDS = [   # in this order: "ยังไม่อนุมัติ" i
 ]
 # the AEs' words for approved estimates (2026-12-03) — "any" becomes approve with them
 _AE_WORDS_RE = re.compile(r"เสนอราคา|ใบเสนอ|ออกราคา|\brfq\b|\bqt\b|\bquote|quotation|ยอดขาย|ยอดเสนอ", re.IGNORECASE)
+# ใบเสนอราคา (quotation, QE…) and ใบประเมินราคา (estimate, E…) are separate documents — the
+# user (2026-12-03): "ถามใบเสนอราคาก็เอาใบเสนอราคามาแสดง ถามใบประเมินก็เอาใบประเมินมาแสดง"
+_QUOTE_WORDS_RE = re.compile(r"ใบเสนอราคา|เสนอราคา|ใบเสนอ|quotation|\bquote|\bqt\b", re.IGNORECASE)
+_ESTIMATE_WORDS_RE = re.compile(r"ใบประเมิน|ประเมินราคา|estimate|\brfq\b|เคาะ|\bE[BP]?\d{8}\b", re.IGNORECASE)
+
+
+def doc_kind(question: str, previous: str = "") -> str:
+    """'quotation' or 'estimate' — from the question, else (a follow-up such as
+    'แล้วเดือนที่แล้วล่ะ') from the questions before it."""
+    for text in (question or "", previous or ""):
+        quote, est = bool(_QUOTE_WORDS_RE.search(text)), bool(_ESTIMATE_WORDS_RE.search(text))
+        if quote and not est:
+            return "quotation"
+        if est:
+            return "estimate"
+    return "estimate"
+
+
 # "ของฉัน / ของผม": the user's own estimates; "ทีมเรา" is the team (their scope anyway)
 _MINE_RE = re.compile(r"ของ(?:ฉัน|ผม|หนู|ดิฉัน|ตัวเอง|กู)|ส่วนตัว|ที่(?:ฉัน|ผม|หนู|ดิฉัน)(?:ทำ|ขาย|ดูแล|เสนอ)")
 _SALES_RE = re.compile(r"ยอดขาย|ขายได้", re.IGNORECASE)
@@ -257,6 +275,7 @@ def plan(question: str, previous: str = "") -> tuple[dict | None, dict]:
                 and not any(rx.search(question or "") for _, rx in _STATUS_WORDS[:3])):
             p["status"] = "approve"          # "ใบเสนอราคา" / "RFQ" mean approved ones to the AEs
         p["mine"] = bool(_MINE_RE.search(question or ""))
+        p["doc_kind"] = doc_kind(question, previous)
         p["asks_sales"] = bool(_SALES_RE.search(question or ""))
         # a check on the last answer ("…เลยหรอ") gets no table; anything else does
         p["full_list"] = factory.wants_all(question)
@@ -622,6 +641,8 @@ def _merge(p: dict, legacy: list[list[dict]] | None, mi2: list[list[dict]]) -> d
 
 
 def search(p: dict) -> dict:
+    if p.get("doc_kind") == "quotation":
+        return search_quotations(p)
     rows_sql, totals_sql = build_search(p)
     legacy_sqls = [rows_sql, totals_sql] + build_breakdowns(p)
     mi2_sqls = build_mi2(p)
@@ -638,6 +659,113 @@ def search(p: dict) -> dict:
         if latest:
             out["latest"] = _newest(p, latest, 3)
     return out
+
+
+# ── quotations (ใบเสนอราคา, QE…): MI2_ESTIMATE.tb_quotation, the latest revision of each ──
+# Its AE is the AE of the estimate it was made from (MI2 tb_rfq, else the old list's
+# sale_id). contact_person is personal data and is never read.
+_Q_STATUS = {"approve": "approve", "pending": "pending", "reject": "reject", "draft": "draft"}
+_Q_STATUS_NAME = {"approve": "อนุมัติแล้ว", "pending": "รออนุมัติ", "reject": "ไม่อนุมัติ", "draft": "ร่าง"}
+_Q_ROWS = f"""SELECT q.quotation_id, q.revision, q.doc_id, q.status, q.customer_id, q.customer_name AS custName,
+        q.job_title AS job_name, q.currency, q.grand_total, q.mid_qty, q.mid_total_ex_vat, q.qty_list,
+        q.issue_date, q.expiry_date, q.approved_at, q.created_at,
+        COALESCE(r.ae_emp_id COLLATE DATABASE_DEFAULT, l.sale_id COLLATE DATABASE_DEFAULT) AS sale_id,
+        COALESCE(r.ae_emp_name COLLATE DATABASE_DEFAULT, (SELECT TOP 1 v.emp_name COLLATE DATABASE_DEFAULT
+            FROM {_AE_VIEW} v WITH (NOLOCK)
+            WHERE v.emp_id COLLATE DATABASE_DEFAULT = l.sale_id COLLATE DATABASE_DEFAULT)) AS ae_name,
+        ROW_NUMBER() OVER (PARTITION BY q.quotation_id ORDER BY q.revision DESC, q.created_at DESC) AS rn
+    FROM {_MI2_QUOTE} q WITH (NOLOCK)
+    LEFT JOIN {_MI2_RFQ} r WITH (NOLOCK) ON r.doc_id = q.doc_id AND ISNULL(r.is_deleted, 0) = 0
+    LEFT JOIN {_LIST} l WITH (NOLOCK) ON l.job_id COLLATE DATABASE_DEFAULT = q.doc_id COLLATE DATABASE_DEFAULT
+    WHERE ISNULL(q.is_deleted, 0) = 0"""
+
+
+def quote_queries(p: dict) -> tuple[str, str]:
+    """(rows, totals per currency) for a quotation list question."""
+    status = p.get("status") if p.get("status") in _Q_STATUS else "any"
+    date_col = "x.approved_at" if status == "approve" else "x.created_at"
+    where = ["x.rn = 1", "x.status IN ('pending', 'reject', 'approve')" if status == "any"
+             else f"x.status = '{_Q_STATUS[status]}'", _not_test_sql("x.job_name", "x.customer_id")]
+    if isinstance(p.get("date_from"), dt.date):
+        where.append(f"{date_col} >= '{p['date_from'].isoformat()}'")
+    if isinstance(p.get("date_to"), dt.date):
+        where.append(f"{date_col} < '{(p['date_to'] + dt.timedelta(days=1)).isoformat()}'")
+    kw = factory.safe_keyword(p.get("keyword"))
+    if kw:
+        where.append(f"(x.job_name LIKE N'%{kw}%' OR x.custName LIKE N'%{kw}%' OR x.customer_id = '{kw}' "
+                     f"OR x.quotation_id = '{kw}' OR x.doc_id = '{kw}' OR {name_match('x.ae_name', kw)} "
+                     f"OR x.sale_id COLLATE DATABASE_DEFAULT IN (SELECT v.emp_id COLLATE DATABASE_DEFAULT "
+                     f"FROM {_AE_VIEW} v WITH (NOLOCK) WHERE v.team_name LIKE N'%{kw}%'))")
+    where += _scope_sql(p, "x.sale_id")
+    base = f"FROM ({_Q_ROWS}) x WHERE {' AND '.join(where)}"
+    rows = f"SELECT TOP {factory.FULL_MAX} x.* {base} ORDER BY {date_col} DESC"
+    totals = (f"SELECT ISNULL(x.currency, 'THB') AS currency, COUNT(*) AS n, SUM(x.grand_total) AS total {base} "
+              f"GROUP BY ISNULL(x.currency, 'THB') ORDER BY COUNT(*) DESC")
+    return rows, totals
+
+
+def search_quotations(p: dict) -> dict:
+    rows_sql, totals_sql = quote_queries(p)
+    rows, totals = _run([rows_sql, totals_sql])
+    return {"rows": rows, "count": sum(int(t.get("n") or 0) for t in totals), "by_currency": totals,
+            "quotations": True}
+
+
+def quote_table(p: dict, rows: list[dict], count: int) -> str:
+    if not rows:
+        return ""
+    shown = rows[:p["limit"]] if p.get("limit") else rows
+    approve = p.get("status") == "approve"
+    title = (f"รายการล่าสุด {len(shown):,} จากทั้งหมด {count:,} ใบ" if count > len(shown)
+             else f"รายการทั้งหมด {count:,} ใบ")
+    head = (f"| เลขที่ | ฉบับที่ | จากใบประเมิน | ชื่องาน | ลูกค้า | AE | สถานะ | ยอดรวม | "
+            f"{'อนุมัติเมื่อ' if approve else 'วันที่ออก'} |\n|---|---:|---|---|---|---|---|---:|---|")
+    body = [f"| {_cell(r.get('quotation_id'), 14)} | {r.get('revision') or 0} | {_cell(r.get('doc_id'), 14)} | "
+            f"{_cell(r.get('job_name'))} | {_cell(r.get('custName'), 40)} | {_cell(r.get('ae_name'), 30)} | "
+            f"{_Q_STATUS_NAME.get(r.get('status'), _cell(r.get('status'), 20))} | "
+            f"{_money(r.get('grand_total'))} {r.get('currency') or 'THB'} | "
+            f"{_when(r.get('approved_at') if approve else (r.get('issue_date') or r.get('created_at')))} |"
+            for r in shown]
+    return f"**{title}**\n\n" + head + "\n" + "\n".join(body)
+
+
+def quote_context(p: dict, data: dict) -> str:
+    now = _bangkok_now().strftime("%Y-%m-%d %H:%M")
+    names = {"approve": "อนุมัติแล้ว", "pending": "รออนุมัติ", "reject": "ไม่อนุมัติ", "draft": "ร่าง"}
+    lines = [f"ข้อมูลใบเสนอราคา (Quotation เลข QE… ที่ออกให้ลูกค้า จากเมนู Quotations ของระบบประเมินราคาใหม่) ณ {now}",
+             "ใบเสนอราคาเป็นคนละเอกสารกับใบประเมินราคา (เลข E…) — คำตอบนี้นับเฉพาะใบเสนอราคา ห้ามเรียกว่าใบประเมิน "
+             "· นับใบละครั้ง (ฉบับแก้ไขล่าสุด)",
+             f"เงื่อนไขที่ค้น: สถานะ: {names.get(p.get('status'), 'ทุกสถานะ (ไม่รวมร่าง)')}"
+             + (f" · ช่วงวันที่ ({'วันที่อนุมัติ' if p.get('status') == 'approve' else 'วันที่สร้าง'}): "
+                f"{p.get('date_from') or 'เริ่มต้น'} ถึง {p.get('date_to') or 'วันนี้'}"
+                if p.get("date_from") or p.get("date_to") else " · ช่วงวันที่: ไม่ระบุ")
+             + (f" · คำค้น: {p['keyword']}" if p.get("keyword") else "")]
+    scope = p.get("scope") or {}
+    if p.get("mine_emp"):
+        lines.append("ขอบเขต: เฉพาะใบที่ผู้ใช้เป็น AE เอง")
+    elif scope and not scope.get("all"):
+        lines.append(f"ขอบเขตสิทธิ์: ผู้ใช้เป็น AE ทีม {', '.join(scope.get('teams') or ['-'])} — นับเฉพาะใบของ AE ในทีมนี้ "
+                     "· ถ้าผู้ใช้ถามถึง AE หรือทีมอื่นแล้วไม่พบ ให้บอกว่าดูได้เฉพาะของทีมตัวเอง")
+    lines.append(f"พบทั้งหมด: {data['count']} ใบ")
+    if data["count"]:
+        lines.append("ยอดรวมในใบเสนอราคา (grand total ตามสกุลเงินในใบ): " + " · ".join(
+            f"{t.get('currency') or 'THB'} {t.get('n') or 0} ใบ รวม {_money(t.get('total'))}" for t in data["by_currency"]))
+        if p.get("full_list"):
+            lines.append("(ผู้ใช้ขอดูรายการทั้งหมด — ระบบจะแนบตารางครบทุกใบต่อท้ายคำตอบให้เอง: ตอบสั้น ๆ ไม่เกิน 2 ประโยค "
+                         "ห้ามเขียนตาราง)")
+        elif p.get("show_list", True):
+            lines.append("(ระบบจะแนบตารางรายการต่อท้ายคำตอบให้เอง — ห้ามเขียนตารางหรือไล่รายการทีละใบเอง ให้เขียนแค่สรุป)")
+        rows = data["rows"][:MAX_ROWS]
+        lines.append(f"ข้อมูลประกอบ: {len(rows)} ใบล่าสุด (ข้อมูลภายใน ห้ามบอกผู้ใช้ว่าดึงได้แค่จำนวนนี้)")
+        lines += [f"[{r.get('quotation_id')}] ฉบับที่ {r.get('revision') or 0} · จากใบประเมิน {r.get('doc_id') or '-'} · "
+                  f"{(r.get('job_name') or '-').strip()} · ลูกค้า {(r.get('custName') or '-').strip()} · "
+                  f"AE {(r.get('ae_name') or '-').strip()} · {_Q_STATUS_NAME.get(r.get('status'), r.get('status'))} · "
+                  f"ยอดรวม {_money(r.get('grand_total'))} {r.get('currency') or 'THB'} · ออก {_when(r.get('issue_date'))} · "
+                  f"อนุมัติ {_when(r.get('approved_at'))}" for r in rows]
+    else:
+        lines.append("(ไม่พบใบเสนอราคาตามเงื่อนไขนี้ — บอกผู้ใช้ตรง ๆ ว่าไม่พบ 'ใบเสนอราคา' (เมนู Quotations) "
+                     "และบอกว่าถ้าต้องการดูใบประเมินราคาที่อนุมัติแล้ว ให้ถามว่า 'ใบประเมินราคา…' — ห้ามเอาใบประเมินมาตอบแทน)")
+    return "\n".join(lines)
 
 
 def lookup_doc(doc_id: str | None, quotation_id: str | None, sale_ids: tuple | None = None) -> dict:
@@ -716,6 +844,8 @@ def list_table(p: dict, rows: list[dict], count: int, title: str | None = None) 
     asked for a number ("ขอ 10 งานล่าสุด")."""
     if not rows:
         return ""
+    if p.get("doc_kind") == "quotation" and rows[0].get("quotation_id"):
+        return quote_table(p, rows, count)
     shown = rows[:p["limit"]] if p.get("limit") else rows
     approve = p.get("status") == "approve"
     head = (f"| เลขที่ | ชื่องาน | ลูกค้า | AE | จำนวน | ราคา (ก่อน VAT) | {'อนุมัติเมื่อ' if approve else 'วันที่'} |\n"
@@ -801,6 +931,8 @@ def describe_filters(p: dict) -> str:
 
 
 def to_context(p: dict, data: dict) -> str:
+    if data.get("quotations"):
+        return quote_context(p, data)
     now = _bangkok_now().strftime("%Y-%m-%d %H:%M")
     head = f"ข้อมูลจากระบบประเมินราคา (ทั้งระบบเดิมและระบบใหม่ MI2) ณ {now}\n"
     if data.get("legacy_missing"):
@@ -863,6 +995,12 @@ def to_context(p: dict, data: dict) -> str:
         lines.append("นิยาม (ยืนยันกับทีมแล้ว): 'เคาะราคาแล้ว' = ใบประเมินราคาที่หัวหน้าอนุมัติราคาแล้ว "
                      "(Approved ในระบบประเมินราคา) — ยังไม่ใช่งานที่ลูกค้าสั่ง")
     lines.append(f"พบทั้งหมด: {data['count']} งาน")
+    if data["count"] and len(data.get("rows") or []) == data["count"]:
+        # 97 here vs 41 on the AI Estimate screen: it lists the new system only (2026-12-03)
+        new = sum(1 for r in data["rows"] if str(r.get("source_system")) == "V2")
+        if 0 < new < data["count"]:
+            lines.append(f"แยกตามระบบ (ต้องบอกผู้ใช้): ระบบประเมินราคาใหม่ (AI Estimate) {new} ใบ · "
+                         f"ระบบประเมินราคาเดิม {data['count'] - new} ใบ — หน้าจอ AI Estimate แสดงเฉพาะของระบบใหม่")
     if data["count"]:
         unpriced = data["count"] - data["priced"]
         lines.append(f"มูลค่ารวม (ผลรวมราคาประเมินก่อน VAT เป็นเงินบาท ที่จำนวนหลักของแต่ละงาน จาก {data['priced']} งาน"

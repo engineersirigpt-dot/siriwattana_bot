@@ -22,6 +22,7 @@ from tests.test_v4_glue import ADMIN, pipe, stream  # noqa: F401  (pipe is a fix
 
 REAL_IS = main._is_priced_jobs_query
 REAL_TRY = main._try_priced_jobs_answer
+REAL_PLAN = pj.plan
 
 # rows as the live list returns them (est_legacy_peek / est19_peek, 2026-11-18)
 ROW = {  # old system (V1), price from tb_rfq_price1
@@ -731,6 +732,72 @@ def test_an_ae_sees_their_team_and_their_own(live, monkeypatch):
          "keyword": None, "mine": True}, {}))
     stream("ใบเสนอราคาของผมเดือนนี้", user=ae)
     assert live.queries[-1]["mine_emp"] == "2690028" and "เฉพาะใบที่ผู้ใช้เป็น AE เอง" in live.contexts[-1][0][0][1]
+
+
+@pytest.mark.parametrize("q, prev, kind", [
+    ("ใบเสนอราคาของ AE ณัฐพร ที่อนุมัติแล้ว ในเดือนพฤศจิกายน", "", "quotation"),
+    ("QT เดือนนี้กี่ใบ", "", "quotation"),
+    ("ใบประเมินราคาที่อนุมัติแล้วเดือนนี้", "", "estimate"),
+    ("RFQ ของลูกค้า IMAGO", "", "estimate"),
+    ("เดือนนี้เคาะราคาไปกี่งาน", "", "estimate"),
+    ("แล้วเดือนที่แล้วล่ะ", "ใบเสนอราคาของ AE สมชาย เดือนนี้", "quotation"),
+    ("แล้วเดือนที่แล้วล่ะ", "ใบประเมินราคาเดือนนี้", "estimate"),
+])
+def test_quotations_and_estimates_are_told_apart(q, prev, kind):
+    # 2026-12-03: "ถามใบเสนอราคาก็เอาใบเสนอราคามาแสดง ถามใบประเมินก็เอาใบประเมินมาแสดง"
+    assert pj.doc_kind(q, prev) == kind
+
+
+def test_quotation_queries():
+    rows, totals = pj.quote_queries({"status": "approve", "date_from": dt.date(2026, 11, 1),
+                                     "date_to": dt.date(2026, 11, 30), "keyword": "สุพัตรา เฮงจินดา",
+                                     "sale_ids": ("2650131",)})
+    assert "FROM MI2_ESTIMATE.dbo.tb_quotation q" in rows and "x.rn = 1" in rows
+    assert "ROW_NUMBER() OVER (PARTITION BY q.quotation_id ORDER BY q.revision DESC" in rows   # latest revision
+    assert "x.status = 'approve'" in rows and "x.approved_at >= '2026-11-01'" in rows
+    assert "x.approved_at < '2026-12-01'" in rows
+    assert "(x.ae_name LIKE N'%สุพัตรา%' AND x.ae_name LIKE N'%เฮงจินดา%')" in rows and "x.sale_id IN ('2650131')" in rows
+    assert "COALESCE(r.ae_emp_id COLLATE DATABASE_DEFAULT, l.sale_id COLLATE DATABASE_DEFAULT)" in rows
+    assert "contact_person" not in rows + totals and "GROUP BY ISNULL(x.currency, 'THB')" in totals
+
+
+def test_a_quotation_question_is_answered_from_quotations(monkeypatch):
+    got = {"rows": [{"quotation_id": "QE2611001", "revision": 1, "doc_id": "E26110834", "status": "approve",
+                     "job_name": "กล่อง", "custName": "ศิริ", "ae_name": "สมชาย", "grand_total": 12000,
+                     "currency": "THB", "approved_at": dt.datetime(2026, 11, 30, 16, 43)}],
+           "totals": [{"currency": "THB", "n": 1, "total": 12000}]}
+    monkeypatch.setattr(pj, "_run", lambda sqls: [got["rows"], got["totals"]])
+    monkeypatch.setattr(pj, "build_search", lambda p: pytest.fail("estimates read for a quotation question"))
+    p = {"status": "approve", "doc_kind": "quotation", "date_from": dt.date(2026, 11, 1),
+         "date_to": dt.date(2026, 11, 30), "keyword": None}
+    d = pj.search(p)
+    assert d["quotations"] and d["count"] == 1
+    text = pj.to_context(p, d)
+    assert "ข้อมูลใบเสนอราคา (Quotation เลข QE…" in text and "ห้ามเรียกว่าใบประเมิน" in text
+    assert "[QE2611001] ฉบับที่ 1 · จากใบประเมิน E26110834" in text and "THB 1 ใบ รวม 12,000.00" in text
+    table = pj.list_table(p, d["rows"], d["count"])
+    assert table.startswith("**รายการทั้งหมด 1 ใบ**")
+    assert "| QE2611001 | 1 | E26110834 | กล่อง | ศิริ | สมชาย | อนุมัติแล้ว | 12,000.00 THB | 2026-11-30 16:43 |" in table
+    none = pj.to_context(p, {"rows": [], "count": 0, "by_currency": [], "quotations": True})
+    assert "ไม่พบ 'ใบเสนอราคา'" in none and "ห้ามเอาใบประเมินมาตอบแทน" in none
+
+
+def test_estimates_say_which_system(monkeypatch):
+    # 97 in the bot vs 41 on the AI Estimate screen: that screen lists the new system only
+    p = {"status": "approve", "date_from": dt.date(2026, 11, 1), "date_to": dt.date(2026, 11, 30), "keyword": None}
+    text = pj.to_context(p, {"rows": [ROW, ROW_V2], "count": 2, "priced": 2, "total": 52138.28})
+    assert "ระบบประเมินราคาใหม่ (AI Estimate) 1 ใบ · ระบบประเมินราคาเดิม 1 ใบ" in text
+
+
+def test_a_quotation_question_goes_to_quotations_in_the_chat(live, monkeypatch):
+    raw = json.dumps({"lookup": True, "status": "approve", "date_from": "2026-11-01", "date_to": "2026-11-30",
+                      "keyword": None})
+    monkeypatch.setattr(pj, "_plan_cached", lambda question, previous, today: (raw, json.dumps(PLAN_USAGE)))
+    monkeypatch.setattr(pj, "plan", REAL_PLAN)
+    stream("ใบเสนอราคาที่อนุมัติแล้วเดือนพฤศจิกายน")
+    assert live.queries[-1]["doc_kind"] == "quotation"
+    stream("ใบประเมินราคาที่อนุมัติแล้วเดือนพฤศจิกายน")
+    assert live.queries[-1]["doc_kind"] == "estimate"
 
 
 def test_non_stream_chat_too(live):
