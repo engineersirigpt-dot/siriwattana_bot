@@ -10,6 +10,16 @@ import { translateJobs } from "@/components/chat/TranslationCard";
 
 type Props = { text: string };
 
+// The plain text of a rendered Markdown node (a table cell's content).
+function cellText(node: unknown): string {
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (Array.isArray(node)) return node.map(cellText).join("");
+  if (node && typeof node === "object" && "props" in (node as object)) {
+    return cellText((node as { props?: { children?: unknown } }).props?.children);
+  }
+  return "";
+}
+
 export function MarkdownMessage({ text: raw }: Props) {
   // a chat-started translation's job marker is not for reading (the chat
   // pages show a card for it; a shared copy shows just the text)
@@ -55,7 +65,7 @@ export function MarkdownMessage({ text: raw }: Props) {
             <thead className="bg-purple-50">{children}</thead>
           ),
           th: ({ children }) => (
-            <th className="border-b border-line px-4 py-2.5 text-left font-semibold text-purple-900">
+            <th className="border-b border-line px-3 py-2.5 text-left font-semibold text-purple-900 whitespace-nowrap">
               {children}
             </th>
           ),
@@ -64,9 +74,17 @@ export function MarkdownMessage({ text: raw }: Props) {
               {children}
             </tr>
           ),
-          td: ({ children }) => (
-            <td className="px-4 py-2.5 align-top text-content2">{children}</td>
-          ),
+          // wrap only between words; a short cell ("เสร็จสิ้น") on one line, a long one (a job
+          // name) in a readable width; a table wider than the box scrolls in it (2026-12-03)
+          td: ({ children }) => {
+            const n = cellText(children).length;
+            return (
+              <td style={{ overflowWrap: "normal", wordBreak: "normal" }}
+                  className={`px-3 py-2.5 align-top text-content2 ${n > 28 ? "min-w-[12rem]" : n <= 12 ? "whitespace-nowrap" : ""}`}>
+                {children}
+              </td>
+            );
+          },
           code: ({ className, children, ...rest }) => {
             const isInline = !className;
             if (isInline) {

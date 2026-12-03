@@ -247,11 +247,13 @@ def test_production_answer(monkeypatch):
     assert "- 2026-12-03 L444APC: 8 ชม. (Breakdown 8 ชม.)" in text and "- เครื่องหยุด 1 เครื่อง: WEB 35K6" in text
     assert "คุณเอ" not in text and "ช่างบี" not in text
     table = fx.ops_table(p, d)
-    assert table.startswith("**รายการทั้งหมด 4**\n\n| แผนก | เครื่อง | เลขงาน | ชื่องาน | กะ | สถานะ |")
-    assert "| Sheet | L444SP | J12600162 | Cedon Notebook | 1 | กำลังผลิต | 29,000 | 20,000 | 200 | 69.0% | 08:42 | 12:49 |" in table
+    # the columns that matter first: the chat box shows about eight (prod 2026-12-03)
+    assert table.startswith("**รายการทั้งหมด 4**\n\n| เครื่อง | เลขงาน | ชื่องาน | สถานะ | เป้าหมาย | ผลิตได้ | % | เสีย |")
+    assert "| L444SP | J12600162 | Cedon Notebook | กำลังผลิต | 29,000 | 20,000 | 69.0% | 200 | 1 | 08:42–12:49 | Sheet |" in table
+    assert "| L444SP | J12600164 | Cedon Booklet | ยังไม่เริ่ม | 13,200 | 0 | 0.0% | 0 | 2 | - | Sheet |" in table
     assert "| ⚠️ แผนน่าสงสัย |" in table
     week = fx.production(dict(p, date_from=dt.date(2026, 11, 30), date_to=dt.date(2026, 12, 1)), today)
-    assert fx.ops_table(p, week).split("\n")[2].startswith("| วันที่ | แผนก |")
+    assert fx.ops_table(p, week).split("\n")[2].startswith("| วันที่ | เครื่อง |")
     assert "- 2026-11-30: แผน 255,269 · ผลิตได้ 23,000 (9.01%) · เสีย 210" in fx.ops_context(p, week, today=today)
 
 
@@ -780,6 +782,19 @@ def test_customer_question_right_after_a_job_is_not_about_that_job(live, monkeyp
     events = stream("งานของลูกค้า IMAGO ถึงไหนบ้าง")
     assert events[-1]["source"] == "factory" and live.jobs == []
     assert 'งานที่ยังไม่ปิดของลูกค้า/แบรนด์ "IMAGO"' in live.docs[0][0][0][1]
+
+
+def test_a_lookup_answer_streams_like_the_others(live, monkeypatch):
+    # prod 2026-12-03: the whole answer came as one delta — a flash, then a lump with a 260-row table
+    monkeypatch.setattr(main, "answer_with_files", lambda *a, **k: (
+        "วันนี้มีแผนผลิต 263 แผนงาน ผลิตได้ 17.76% ของแผนค่ะ", {"model": "gpt-4.1", "cost_usd": 0.001}))
+    monkeypatch.setattr(fx, "ops_table", lambda p, d: "**รายการทั้งหมด 1**\n\n| a | b |\n|---|---|\n| 1 | 2 |")
+    events = stream("สัปดาห์นี้มีงานต้องส่งกี่งาน")
+    assert {"type": "status", "state": "mi_lookup"} in events           # "กำลังดึงข้อมูลจากระบบ MI…"
+    deltas = [e["v"] for e in events if e["type"] == "delta"]
+    assert len(deltas) > 2 and deltas[-1].startswith("\n\n**รายการทั้งหมด 1**")   # the table comes whole, last
+    assert "".join(deltas) == ("วันนี้มีแผนผลิต 263 แผนงาน ผลิตได้ 17.76% ของแผนค่ะ\n\n"
+                               "**รายการทั้งหมด 1**\n\n| a | b |\n|---|---|\n| 1 | 2 |")
 
 
 def test_not_a_lookup_goes_the_normal_way(live, monkeypatch):
