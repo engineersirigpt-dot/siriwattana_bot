@@ -135,3 +135,44 @@ def verify_mi_credentials(username: str, password: str) -> dict | None:
         "display_name": (row[1] or row[0] or "").strip(),
         "emp_id": str(row[2]).strip() if row[2] is not None else None,
     }
+
+
+_EMP_IDS: dict[str, str] = {}
+
+
+def emp_id_for(username: str | None) -> str | None:
+    """The MI employee id of a chatbot user (whose username is the MI user_account
+    or, after SSO, the emp_id). Used to scope prices to the user's AE team
+    (2026-12-03). Successful lookups are cached; None when MI can't say."""
+    name = (username or "").strip()
+    if not name:
+        return None
+    if name in _EMP_IDS:
+        return _EMP_IDS[name]
+    if not mi_enabled():
+        return None
+    try:
+        import pymssql
+
+        conn = pymssql.connect(server=MI_DB_SERVER, port=MI_DB_PORT, user=MI_DB_USER, password=MI_DB_PASSWORD,
+                               database=MI_DB_NAME, timeout=MI_CONNECT_TIMEOUT, login_timeout=MI_CONNECT_TIMEOUT)
+    except Exception as exc:
+        logger.warning("MI DB connect failed (emp id): %s", exc)
+        return None
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT TOP 1 emp_id FROM dbo.vw_AUTHEN_user_account WHERE user_account = %s OR emp_id = %s",
+                    (name, name))
+        row = cur.fetchone()
+    except Exception as exc:
+        logger.warning("MI DB query failed (emp id): %s", exc)
+        row = None
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+    emp = str(row[0]).strip() if row and row[0] is not None else None
+    if emp:
+        _EMP_IDS[name] = emp
+    return emp

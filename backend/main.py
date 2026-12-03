@@ -2283,12 +2283,44 @@ def _try_priced_jobs_answer(
         audit_log("priced_jobs_locked", user=user, request=request, detail={"session_id": sid})
         return {"answer": text, "source": "priced_jobs_locked", "session_id": sid,
                 "session_title": stitle, "message_id": mid}
+
+    # Whose prices this user may see (AE feedback 2026-12-03): their own sales team's;
+    # team heads and admins every team; anyone else none. Fails closed.
+    def _held(text: str, source: str) -> dict:
+        mid = save_chat_message_pg(
+            user_id=user["id"], session_id=sid, question=question, answer=text, source=source,
+            knowledge_id=None, mode=mode, usage=accumulate_usage(plan_usage) if plan_usage else None,
+        )
+        audit_log(source, user=user, request=request, detail={"session_id": sid})
+        return {"answer": text, "source": source, "session_id": sid, "session_title": stitle, "message_id": mid}
+
+    emp = None
+    if user.get("role") != "admin" or p.get("mine"):
+        from mi_auth import emp_id_for
+
+        name = str(user.get("username") or "").strip()
+        emp = emp_id_for(name) or (name if re.fullmatch(r"\d{4,10}", name) else None)
+    try:
+        scope = priced_jobs.scope_for(emp, user.get("role"))
+    except Exception as e:
+        audit_log("priced_jobs_scope_failed", user=user, request=request,
+                  detail={"session_id": sid, "error": f"{type(e).__name__}: {str(e)[:200]}"})
+        return _held("ขออภัยค่ะ ตอนนี้ตรวจสิทธิ์การดูข้อมูลราคาจากระบบ MI ไม่สำเร็จ ลองถามใหม่อีกครั้งในอีกสักครู่ค่ะ",
+                     "priced_jobs_error")
+    if not scope.get("all") and not scope.get("member"):
+        return _held("ข้อมูลราคา ใบเสนอราคา และยอดขาย ดูได้เฉพาะทีมขาย (AE) ของใบนั้น หัวหน้าทีม และผู้ดูแลระบบค่ะ "
+                     "ถ้าคุณอยู่ทีมขายแต่เห็นข้อความนี้ แจ้งผู้ดูแลระบบให้ตรวจรายชื่อทีมขายในระบบ MI ได้ค่ะ "
+                     "ส่วนสถานะงาน การผลิต และงานต้องส่ง ถามได้ตามปกติค่ะ", "priced_jobs_noteam")
+    p["scope"] = scope
+    p["sale_ids"] = None if scope.get("all") else scope.get("sale_ids") or ()
+    if p.get("mine") and emp:
+        p["mine_emp"] = emp
     import time as _time
 
     t0 = _time.monotonic()
     try:
         if p.get("doc_id") or p.get("quotation_id"):
-            data = priced_jobs.lookup_doc(p.get("doc_id"), p.get("quotation_id"))
+            data = priced_jobs.lookup_doc(p.get("doc_id"), p.get("quotation_id"), p.get("sale_ids"))
         else:
             data = priced_jobs.search(p)
     except Exception as e:
