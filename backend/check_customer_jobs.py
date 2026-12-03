@@ -65,31 +65,41 @@ def _breakdown(k, rows, today):
     print("  by job kind / stage / due date:")
     for (kind, stage), ages in sorted(kinds.items()):
         print(f"    {kind:<3} {stage:<11} {sum(ages.values()):>4}  {dict(sorted(ages.items()))}")
+    # one query per check: a failing one (collation, column type) must not stop the rest
+    checks = {
+        "is_child": "ISNULL(m.parent_jobid, '') <> ''",
+        "has_child": "EXISTS (SELECT 1 FROM mi.dbo.mi m2 WITH (NOLOCK) WHERE m2.parent_jobid = m.jobid)",
+        "has_plan": "EXISTS (SELECT 1 FROM mi.dbo.machine_planning p WITH (NOLOCK) WHERE p.jobid = m.jobid)",
+        "has_handwork": "EXISTS (SELECT 1 FROM mi.dbo.Si_jobopen_man w WITH (NOLOCK) WHERE w.JobID = m.jobid)",
+        "has_delivery_request": "EXISTS (SELECT 1 FROM mi.dbo.mi_delivery d WITH (NOLOCK) WHERE d.JobId = m.jobid)",
+        "has_fg_pallet": "EXISTS (SELECT 1 FROM mi.dbo.FG_Product_Pallet f WITH (NOLOCK) WHERE f.job_id = m.jobid)",
+        "has_qc": "EXISTS (SELECT 1 FROM QC_MASTER.dbo.tb_qc_head h WITH (NOLOCK) "
+                  "WHERE h.job_id COLLATE DATABASE_DEFAULT = m.jobid COLLATE DATABASE_DEFAULT)",
+        "same_name_j_job": "EXISTS (SELECT 1 FROM mi.dbo.mi m3 WITH (NOLOCK) WHERE m3.custid = m.custid "
+                           "AND CONVERT(nvarchar(400), m3.job_name) = CONVERT(nvarchar(400), m.job_name) "
+                           "AND m3.jobid <> m.jobid AND m3.jobid LIKE 'J%')",
+    }
     with session() as s:
         for kind, cond in (("num", "m.jobid NOT LIKE 'J%'"), ("J", "m.jobid LIKE 'J%'")):
-            q = s.run(f"""SELECT COUNT(*) AS n,
-                SUM(CASE WHEN ISNULL(m.parent_jobid, '') <> '' THEN 1 ELSE 0 END) AS is_child,
-                SUM(CASE WHEN EXISTS (SELECT 1 FROM mi.dbo.mi m2 WITH (NOLOCK) WHERE m2.parent_jobid = m.jobid)
-                    THEN 1 ELSE 0 END) AS has_child,
-                SUM(CASE WHEN EXISTS (SELECT 1 FROM mi.dbo.machine_planning p WITH (NOLOCK) WHERE p.jobid = m.jobid)
-                    THEN 1 ELSE 0 END) AS has_plan,
-                SUM(CASE WHEN EXISTS (SELECT 1 FROM mi.dbo.mi_delivery d WITH (NOLOCK) WHERE d.JobId = m.jobid)
-                    THEN 1 ELSE 0 END) AS has_delivery_request,
-                SUM(CASE WHEN EXISTS (SELECT 1 FROM mi.dbo.FG_Product_Pallet f WITH (NOLOCK) WHERE f.job_id = m.jobid)
-                    THEN 1 ELSE 0 END) AS has_fg_pallet,
-                SUM(CASE WHEN EXISTS (SELECT 1 FROM QC_MASTER.dbo.tb_qc_head h WITH (NOLOCK) WHERE h.job_id = m.jobid)
-                    THEN 1 ELSE 0 END) AS has_qc,
-                SUM(CASE WHEN EXISTS (SELECT 1 FROM mi.dbo.mi m3 WITH (NOLOCK) WHERE m3.custid = m.custid
-                    AND m3.job_name = m.job_name AND m3.jobid <> m.jobid AND m3.jobid LIKE 'J%') THEN 1 ELSE 0 END)
-                    AS same_name_j_job
-                {OPEN} AND (c.custName LIKE N'%{k}%' OR m.custid = '{k}' OR m.job_name LIKE N'%{k}%') AND {cond}""")[0]
-            print(f"  {kind} jobs, open: " + ", ".join(f"{a} {b}" for a, b in q.items()))
+            where = f"{OPEN} AND (c.custName LIKE N'%{k}%' OR m.custid = '{k}' OR m.job_name LIKE N'%{k}%') AND {cond}"
+            parts = []
+            for name, expr in checks.items():
+                try:
+                    n = s.run(f"SELECT COUNT(*) AS n, SUM(CASE WHEN {expr} THEN 1 ELSE 0 END) AS y {where}")[0]
+                    parts.append(f"{name} {n['y'] or 0}/{n['n']}")
+                except Exception as e:
+                    parts.append(f"{name} error ({str(e)[:60]})")
+            print(f"  {kind} open jobs: " + ", ".join(parts))
         if not getattr(_breakdown, "cols_done", False):
             _breakdown.cols_done = True
-            cols = s.run("""SELECT COLUMN_NAME FROM mi.INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = 'mi'
-                AND (COLUMN_NAME LIKE '%type%' OR COLUMN_NAME LIKE '%kind%' OR COLUMN_NAME LIKE '%group%'
-                     OR COLUMN_NAME LIKE '%cat%' OR COLUMN_NAME LIKE '%status%' OR COLUMN_NAME LIKE '%ref%'
-                     OR COLUMN_NAME LIKE '%source%' OR COLUMN_NAME LIKE '%order%' OR COLUMN_NAME LIKE '%sale%')""")
+            try:
+                cols = s.run("""SELECT COLUMN_NAME FROM mi.INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = 'mi'
+                    AND (COLUMN_NAME LIKE '%type%' OR COLUMN_NAME LIKE '%kind%' OR COLUMN_NAME LIKE '%group%'
+                         OR COLUMN_NAME LIKE '%cat%' OR COLUMN_NAME LIKE '%status%' OR COLUMN_NAME LIKE '%ref%'
+                         OR COLUMN_NAME LIKE '%source%' OR COLUMN_NAME LIKE '%order%' OR COLUMN_NAME LIKE '%sale%')""")
+            except Exception as e:
+                print(f"  mi columns: error ({str(e)[:80]})")
+                cols = []
             names = [c["COLUMN_NAME"] for c in cols]
             print("  mi columns that may tell job kinds apart:", ", ".join(names) or "-")
             # values only for code-like columns: no name / person columns, at most 20 distinct values
@@ -113,6 +123,38 @@ def _breakdown(k, rows, today):
                     print(f"    {col}: skipped ({type(e).__name__})")
 
 
+def _numeric_overview():
+    """All customers: jobs created 1-480 days ago, by kind — how many ever got a production
+    record, a shipment, or were closed. Tells whether numeric jobs are tracked in MI at all."""
+    print("\n== all customers, jobs created in the last 480 days")
+    with session() as s:
+        for kind, cond in (("num", "m.jobid NOT LIKE 'J%'"), ("J", "m.jobid LIKE 'J%'")):
+            try:
+                r = s.run(f"""SELECT COUNT(*) AS jobs,
+                    SUM(CASE WHEN EXISTS (SELECT 1 FROM mi.dbo.mi_close_job z WITH (NOLOCK) WHERE z.job_id = m.jobid)
+                        THEN 1 ELSE 0 END) AS closed,
+                    SUM(CASE WHEN ISNULL(m.cancelJob, 0) = 1 OR ISNULL(m.deleteJob, 0) = 1 THEN 1 ELSE 0 END) AS cancelled,
+                    SUM(CASE WHEN EXISTS (SELECT 1 FROM mi.dbo.timesheet_header t WITH (NOLOCK) WHERE t.header_jobid = m.jobid)
+                          OR EXISTS (SELECT 1 FROM mi.dbo.machine_planning p WITH (NOLOCK) WHERE p.jobid = m.jobid)
+                        THEN 1 ELSE 0 END) AS produced_or_planned,
+                    SUM(CASE WHEN EXISTS (SELECT 1 FROM mi.dbo.mi_delivery_docket_detail d WITH (NOLOCK) WHERE d.jobid = m.jobid)
+                          OR EXISTS (SELECT 1 FROM mi.dbo.FG_Product_Pallet f WITH (NOLOCK) WHERE f.job_id = m.jobid)
+                        THEN 1 ELSE 0 END) AS docket_or_pallet,
+                    MIN(m.jobid) AS first_id, MAX(m.jobid) AS last_id
+                    FROM mi.dbo.mi m WITH (NOLOCK)
+                    WHERE m.createDate >= DATEADD(day, -480, GETDATE()) AND {cond}""")[0]
+                print(f"  {kind}: " + ", ".join(f"{a} {b}" for a, b in r.items()))
+            except Exception as e:
+                print(f"  {kind}: error ({str(e)[:80]})")
+            try:
+                r = s.run(f"""SELECT LEFT(m.jobid, 2) AS prefix, COUNT(*) AS n FROM mi.dbo.mi m WITH (NOLOCK)
+                    WHERE m.createDate >= DATEADD(day, -480, GETDATE()) AND {cond}
+                    GROUP BY LEFT(m.jobid, 2) ORDER BY COUNT(*) DESC""")
+                print(f"    id prefixes: " + ", ".join(f"{x['prefix']} ({x['n']})" for x in r[:12]))
+            except Exception as e:
+                print(f"    id prefixes: error ({str(e)[:80]})")
+
+
 def main():
     keywords = sys.argv[1:]
     with session() as s:
@@ -120,6 +162,7 @@ def main():
                     "GROUP BY c.custName ORDER BY COUNT(*) DESC")
     print("customers with the most open jobs:", ", ".join(f"{t['custName']} ({t['n']})" for t in top))
     keywords += [t["custName"] for t in top]
+    _numeric_overview()
     for kw in keywords or ["IMAGO"]:
         k = safe_keyword(kw)
         print(f"\n== {kw}")
