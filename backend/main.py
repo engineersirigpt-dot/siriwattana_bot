@@ -2269,6 +2269,20 @@ def _try_priced_jobs_answer(
     sid, stitle = ensure_session_pg(
         user_id=user["id"], session_id=session_id, first_question=question, mode=mode,
     )
+    if priced_jobs.PRICED_JOBS_MODE == "admin" and user.get("role") != "admin":
+        # Prices go team-scoped (AE feedback 2026-12-03: each AE team sees only its own;
+        # IT saw every team's). PRICED_JOBS_MODE=admin holds them for admins until then —
+        # a clear message here, so the plain AI doesn't answer price questions without data.
+        text = ("ข้อมูลราคา ใบเสนอราคา และยอดขาย กำลังปรับให้แต่ละทีมดูได้เฉพาะของทีมตัวเองค่ะ "
+                "ระหว่างนี้จึงเปิดให้เฉพาะผู้ดูแลระบบ ส่วนสถานะงาน การผลิต และงานต้องส่ง ถามได้ตามปกติค่ะ")
+        mid = save_chat_message_pg(
+            user_id=user["id"], session_id=sid, question=question, answer=text,
+            source="priced_jobs_locked", knowledge_id=None, mode=mode,
+            usage=accumulate_usage(plan_usage) if plan_usage else None,
+        )
+        audit_log("priced_jobs_locked", user=user, request=request, detail={"session_id": sid})
+        return {"answer": text, "source": "priced_jobs_locked", "session_id": sid,
+                "session_title": stitle, "message_id": mid}
     import time as _time
 
     t0 = _time.monotonic()

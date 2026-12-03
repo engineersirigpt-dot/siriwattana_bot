@@ -600,6 +600,17 @@ def test_database_down_gives_a_thai_message(live, monkeypatch):
     assert live.contexts == []                               # no AI answer was made up
 
 
+def test_admin_mode_holds_prices_for_admins(live, monkeypatch):
+    # 2026-12-03: prices go team-scoped; until then PRICED_JOBS_MODE=admin keeps them for admins
+    monkeypatch.setattr(pj, "PRICED_JOBS_MODE", "admin")
+    events = stream("เดือนนี้มีใบเสนอราคาที่อนุมัติแล้วกี่ใบ", user={"id": 9, "role": "user", "username": "staff"})
+    shown = "".join(e.get("v", "") for e in events if e["type"] == "delta")
+    assert events[-1]["source"] == "priced_jobs_locked" and "เปิดให้เฉพาะผู้ดูแลระบบ" in shown
+    assert live.queries == [] and live.contexts == []                # nothing read, no answer model
+    events = stream("เดือนนี้มีใบเสนอราคาที่อนุมัติแล้วกี่ใบ")    # an admin still gets the answer
+    assert events[-1]["source"] == "priced_jobs" and live.queries
+
+
 def test_non_stream_chat_too(live):
     from tests.test_v4_glue import post
 
