@@ -406,9 +406,11 @@ def due_jobs(p: dict, today: dt.date | None = None) -> dict:
 # (flag or "ยกเลิก" in the name), opened in the last 240 days (older open jobs
 # are data-entry leftovers, as for due dates). Each job's stage comes from the
 # same shipped measure as overdue (dockets or issued FG pallets) and from its
-# time sheets — both checked against the MI screens on 2026-11-18.
+# time sheets — both checked against the MI screens on 2026-11-18. Most open jobs
+# are fully shipped and only wait to be closed in MI (244 of สยามยีเอส's 295,
+# 2026-12-03): those come last, the ones still to ship first.
 CUSTOMER_STAGE = {"shipped": "ส่งครบแล้ว (รอปิดงาน)", "partial": "ส่งแล้วบางส่วน",
-                  "producing": "ผลิตแล้ว ยังไม่ได้ส่ง", "not_started": "ยังไม่มีบันทึกการผลิต"}
+                  "producing": "เริ่มผลิตแล้ว ยังไม่ได้ส่ง", "not_started": "ยังไม่มีบันทึกการผลิต"}
 CUSTOMER_STAGES = ("not_started", "producing", "partial", "shipped")
 
 
@@ -446,7 +448,8 @@ def customer_query(p: dict, today: dt.date) -> str | None:
           AND ISNULL(m.cancelJob, 0) = 0 AND ISNULL(m.deleteJob, 0) = 0 AND m.job_name NOT LIKE N'%ยกเลิก%'
           AND NOT EXISTS (SELECT 1 FROM mi.dbo.mi_close_job z WITH (NOLOCK) WHERE z.job_id = m.jobid)
           AND (c.custName LIKE N'%{kw}%' OR m.custid = '{kw}' OR m.job_name LIKE N'%{kw}%')
-        ORDER BY CASE WHEN LEN(m.due1) = 10 THEN m.due1 ELSE '9999' END, m.jobid"""
+        ORDER BY CASE WHEN m.qty1 > 0 AND {_SHIPPED} >= m.qty1 THEN 1 ELSE 0 END,
+                 CASE WHEN LEN(m.due1) = 10 THEN m.due1 ELSE '9999' END, m.jobid"""
 
 
 def customer_jobs(p: dict, today: dt.date | None = None) -> dict:
@@ -904,8 +907,8 @@ def ops_context(p: dict, data: dict, today: dt.date | None = None) -> str:
                   "ไม่รวมงานยกเลิก) · ยอดส่งแล้ว = ยอดที่มากกว่าระหว่างใบส่งของกับพาเลทที่เบิกออกจากคลัง",
                   f"พบทั้งหมด: {'อย่างน้อย ' if data.get('capped') else ''}{data['count']} งาน"]
         if data["count"] > len(rows):
-            lines.append(f"(ข้อมูลประกอบด้านล่าง: {len(rows)} งานแรกตามวันกำหนดส่ง — เป็นข้อมูลภายใน "
-                         "ห้ามบอกผู้ใช้ว่าระบบแสดงหรือดึงได้แค่กี่งาน ตารางที่ระบบแนบมีหัวตารางบอกจำนวนเอง)")
+            lines.append(f"(ข้อมูลประกอบด้านล่าง: {len(rows)} งานแรก งานที่ยังส่งไม่ครบก่อน ตามวันกำหนดส่ง — "
+                         "เป็นข้อมูลภายใน ห้ามบอกผู้ใช้ว่าระบบแสดงหรือดึงได้แค่กี่งาน ตารางที่ระบบแนบมีหัวตารางบอกจำนวนเอง)")
         if not data["count"]:
             lines.append("(ไม่พบงานที่ยังไม่ปิด — ลูกค้านี้อาจไม่มีงานค้าง หรือชื่อที่ถามไม่ตรงกับชื่อในระบบ: "
                          "บอกผู้ใช้ทั้งสองความเป็นไปได้)")
@@ -913,10 +916,14 @@ def ops_context(p: dict, data: dict, today: dt.date | None = None) -> str:
             lines.append("คำค้นตรงกับลูกค้าหลายราย (ต้องบอกผู้ใช้): "
                          + ", ".join(f"{n} {k} งาน" for n, k in names[:8]))
         if data["count"]:
-            lines.append("สถานะ (เขียนเป็นข้อย่อย ข้อละบรรทัด):")
-            lines += [f"- {CUSTOMER_STAGE[s]}: {st[s]} งาน" for s in CUSTOMER_STAGES if st.get(s)]
+            todo = data["count"] - st.get("shipped", 0)
+            lines.append("สถานะ (เขียนเป็นข้อย่อย ข้อละบรรทัด ตามนี้ — เริ่มจากงานที่ยังส่งไม่ครบ):")
+            lines.append(f"- ยังส่งไม่ครบ: {todo} งาน")
+            lines += [f"  - {CUSTOMER_STAGE[s]}: {st[s]} งาน" for s in CUSTOMER_STAGES[:3] if st.get(s)]
             if data.get("late"):
-                lines.append(f"- ในจำนวนนี้เลยกำหนดส่งแล้วแต่ยังส่งไม่ครบ: {data['late']} งาน")
+                lines.append(f"  - ในจำนวนนี้เลยกำหนดส่งแล้ว: {data['late']} งาน")
+            if st.get("shipped"):
+                lines.append(f"- ส่งครบแล้ว แต่ยังไม่ได้ปิดงานในระบบ MI: {st['shipped']} งาน")
         for r in rows:
             lines.append(f"- {r.get('jobid')} | {r.get('job_name') or '-'} | ลูกค้า: {r.get('custName') or '-'} | "
                          f"สั่ง {_n(r.get('qty1'))} | ส่งแล้ว {_n(r.get('delivered') or 0)} | "

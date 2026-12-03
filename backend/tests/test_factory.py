@@ -187,6 +187,7 @@ def test_customer_query():
     assert "Si_jobopen_man" in sql and "Si_jobopen_packing" in sql
     assert "m.due1 < '2026-11-18'" in sql and "THEN 'shipped'" in sql and "'not_started'" in sql
     assert "ISNULL(m.docType, '') <> 'est'" in sql      # 637 of สยามยีเอส's 932 "open jobs" were estimates
+    assert "ORDER BY CASE WHEN m.qty1 > 0 AND CASE WHEN ISNULL(x.delivered" in sql   # fully shipped ones last
     assert fx.customer_query({"kind": "customer", "keyword": None}, TODAY) is None
 
 
@@ -338,8 +339,10 @@ def test_customer_context():
                               "customers": [("IMAGO A", 40), ("IMAGO B", 5)]}, today=TODAY)
     assert 'งานที่ยังไม่ปิดของลูกค้า/แบรนด์ "IMAGO"' in text and "พบทั้งหมด: 45 งาน" in text
     assert "คำค้นตรงกับลูกค้าหลายราย (ต้องบอกผู้ใช้): IMAGO A 40 งาน, IMAGO B 5 งาน" in text
-    assert ("- ยังไม่มีบันทึกการผลิต: 10 งาน\n- ผลิตแล้ว ยังไม่ได้ส่ง: 20 งาน\n- ส่งแล้วบางส่วน: 12 งาน\n"
-            "- ส่งครบแล้ว (รอปิดงาน): 3 งาน\n- ในจำนวนนี้เลยกำหนดส่งแล้วแต่ยังส่งไม่ครบ: 3 งาน") in text
+    # still to ship first: most open jobs are shipped and only wait to be closed (244 of 295, 2026-12-03)
+    assert ("- ยังส่งไม่ครบ: 42 งาน\n  - ยังไม่มีบันทึกการผลิต: 10 งาน\n  - เริ่มผลิตแล้ว ยังไม่ได้ส่ง: 20 งาน\n"
+            "  - ส่งแล้วบางส่วน: 12 งาน\n  - ในจำนวนนี้เลยกำหนดส่งแล้ว: 3 งาน\n"
+            "- ส่งครบแล้ว แต่ยังไม่ได้ปิดงานในระบบ MI: 3 งาน") in text
     assert "ผลิตล่าสุด 2026-11-09 | กำหนดส่ง 2026-11-10 | สถานะ: ส่งแล้วบางส่วน (เลยกำหนด)" in text
     assert "ระบบจะแนบตารางรายการต่อท้ายคำตอบให้เอง" in text
     none = fx.ops_context(p, {"rows": [], "count": 0, "late": 0, "stages": {}, "customers": []}, today=TODAY)
