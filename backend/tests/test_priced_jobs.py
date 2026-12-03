@@ -140,7 +140,7 @@ def test_search_reads_the_old_system_minus_what_mi2_owns():
         # selling price only: the price table's cost columns are never read
         for col in ("total_material", "total_print", "total_process", "marking", "profit_sharing", "sale_id"):
             assert col not in sql, col
-    assert rows_sql.startswith(f"SELECT TOP {pj.MAX_ROWS} ")
+    assert rows_sql.startswith("SELECT TOP 1000 ")      # every row for the table (owner, 2026-12-03)
     assert "ORDER BY CASE WHEN x.qty = x.main_qty THEN 0 ELSE 1 END, x.qty" in rows_sql   # price at the main qty
     assert "x.total_price - ISNULL(x.tax, 0) AS price_ex" in rows_sql                     # before tax, like MI2
     # export jobs (USD / EUR) keep baht in total_price, so every priced job is summed
@@ -161,7 +161,7 @@ def test_mi2_is_read_directly_in_the_same_shape():
         assert "r.estimate_name NOT LIKE N'%ทดสอบ%'" in q
         assert "N'%AROMA DROP TABLE x--%'" in q and "';" not in q
     rows = sqls[0]
-    assert rows.startswith(f"SELECT TOP {pj.MAX_ROWS} r.doc_id AS job_id, r.estimate_name AS job_name")
+    assert rows.startswith("SELECT TOP 1000 r.doc_id AS job_id, r.estimate_name AS job_name")
     assert "CAST(r.approved_at AS datetime) AS estimate_date" in rows and "'V2' AS source_system" in rows
     assert "WHEN 'approve' THEN 3" in rows and "WHEN r.doc_id LIKE 'EB%' THEN 'book'" in rows
     assert "r.estimate_status IN ('pending', 'reject', 'approve')" in pj.build_mi2({"status": "any"})[0]
@@ -195,7 +195,8 @@ def test_a_full_list_fetches_every_row_but_the_fallback_stays_small(monkeypatch)
     (legacy, mi2), = calls
     assert legacy[0].startswith("SELECT TOP 1000 ") and legacy[-1].startswith("SELECT TOP 3 ")
     assert mi2[0].startswith("SELECT TOP 1000 ") and mi2[-1].startswith("SELECT TOP 3 ")
-    assert pj.build_search(dict(p, full_list=False))[0].startswith(f"SELECT TOP {pj.MAX_ROWS} ")
+    # every row for the table even without "ทั้งหมด" (owner, 2026-12-03)
+    assert pj.build_search(dict(p, full_list=False))[0].startswith("SELECT TOP 1000 ")
 
 
 MI2_ROW = {"job_id": "E26110600", "job_name": "กล่อง MI2", "customer_id": "C2014056", "custName": "โชติวัฒน์ (MI2)",
@@ -399,10 +400,13 @@ def test_list_table_is_built_in_code():
     assert lines[4] == ("| E26110464 | Box A / B | โชติวัฒน์อุตสาหกรรมการผลิต | 3,000 | 26,305.78 THB | "
                         "2026-11-18 11:25 |")
     assert lines[5] == "| E26110334 | กล่อง Jaelek | ลูกค้าใหม่ | 500 | 25,832.50 THB | 2026-11-13 11:18 |"
-    many = pj.list_table({"status": "approve"}, [ROW] * 40, 661)
-    assert many.count("| E26110464 |") == 10                    # more than 15 → the newest 10
-    assert pj.list_table({"status": "approve"}, [ROW] * 12, 12).count("| E26110464 |") == 12
-    assert "**" not in pj.list_table({"status": "approve"}, [ROW], 1)   # all shown → no "x จากทั้งหมด"
+    # every row fetched (owner, 2026-12-03: an Excel of "135 งาน" held only the 10 the table showed)
+    many = pj.list_table({"status": "approve"}, [ROW] * 135, 135)
+    assert many.count("| E26110464 |") == 135 and many.startswith("**รายการทั้งหมด 135 งาน**")
+    # a number asked for ("ขอ 10 งานล่าสุด") limits it
+    ten = pj.list_table({"status": "approve", "limit": 10}, [ROW] * 135, 135)
+    assert ten.count("| E26110464 |") == 10 and ten.startswith("**รายการล่าสุด 10 จากทั้งหมด 135 งาน**")
+    assert pj.list_table({"status": "approve"}, [ROW], 1).startswith("**รายการทั้งหมด 1 งาน**")
     assert pj.list_table({"status": "approve"}, [], 0) == ""
     # "ขอดูทั้งหมด": every fetched row, and the title says so
     full = pj.list_table({"status": "approve", "full_list": True}, [ROW] * 661, 661)

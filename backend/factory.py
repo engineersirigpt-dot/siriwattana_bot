@@ -51,7 +51,11 @@ OPS_TRIGGER_RE = re.compile(
     # a customer's jobs: "งานของลูกค้า X ถึงไหนบ้าง", "ลูกค้า X มีงานค้างอะไรบ้าง", "งาน Weber เป็นยังไง"
     # — not every "งานของ…" ("สรุปงานของฉัน"): each match costs a planner call
     r"งาน(?:ของ)?\s*ลูกค้า|ลูกค้า.{0,40}(?:งาน|ถึงไหน|ค้าง|สถานะ)|งานของ\s*(?:บริษัท|บ\.|ทาง|[A-Za-z])|"
-    r"งาน\s*[A-Za-z].{1,30}(?:ถึงไหน|ค้าง|สถานะ|เป็นยังไง|เป็นไง)",
+    r"งาน\s*[A-Za-z].{1,30}(?:ถึงไหน|ค้าง|สถานะ|เป็นยังไง|เป็นไง)|"
+    # production by day / the machine plan: "วันนี้มีงานไหนผลิตบ้าง", "พรุ่งนี้มีแผนผลิตอะไร"
+    r"(?:วันนี้|เมื่อวาน|พรุ่งนี้|มะรืน|สัปดาห์|อาทิตย์|เดือนนี้|ตอนนี้|เช้านี้|เมื่อคืน|กะ).{0,25}"
+    r"(?:ผลิต|เดินเครื่อง|เดินงาน|รันงาน|พิมพ์งาน)|(?:ผลิต|เดินเครื่อง|เดินงาน).{0,25}"
+    r"(?:วันนี้|เมื่อวาน|พรุ่งนี้|อะไรบ้าง|งานไหน|กี่งาน)|แผนผลิต|แผนการผลิต|แผนเครื่อง|คิวเครื่อง|ยอดผลิต",
     re.IGNORECASE,
 )
 
@@ -110,7 +114,10 @@ def extract_job(text: str) -> str | None:
 # about that one job ("มีงานที่เลยกำหนดส่งอยู่ 1 งาน", prod 2026-11-18). A question about
 # many jobs is not a follow-up on the last one — unless it says "งานนี้".
 _THIS_JOB_RE = re.compile(r"งานนี้|งานนั้น|จ๊อบนี้|job\s*นี้", re.IGNORECASE)
-_MANY_JOBS_RE = re.compile(r"กี่งาน|กี่จ๊อบ|กี่\s*job|งานไหน|มีงาน|งานที่|ทุกงาน|งานทั้งหมด|งานของ|งานลูกค้า",
+_MANY_JOBS_RE = re.compile(r"กี่งาน|กี่จ๊อบ|กี่\s*job|งานไหน|มีงาน|งานที่|ทุกงาน|งานทั้งหมด|งานของ|งานลูกค้า|"
+                           r"แผนผลิต|แผนการผลิต|มีแผน|ผลิตอะไรบ้าง|ผลิตงานอะไร|ทุกเครื่อง|เครื่องไหน.{0,10}"
+                           r"(?:วันนี้|เมื่อวาน|พรุ่งนี้)|(?:วันนี้|เมื่อวาน|พรุ่งนี้|สัปดาห์|อาทิตย์|เดือนนี้).{0,15}"
+                           r"เครื่องไหน|เครื่อง\s*[A-Za-z]{1,6}\s*\d",
                            re.IGNORECASE)
 
 
@@ -160,6 +167,21 @@ _ALL_RE = re.compile(
 
 def wants_all(question: str) -> bool:
     return bool(_ALL_RE.search((question or "").strip()))
+
+
+# Tables list every row by default (owner, 2026-12-03: "เอาทุกๆส่วนมาทั้งหมดเลย" — a user who
+# wants fewer says how many). "ขอ 10 งานล่าสุด", "แค่ 5 รายการ", "top 20" → that many rows.
+_TOP_RE = re.compile(
+    r"(?:ขอ|แค่|เอา|ดู|แสดง|top|ล่าสุด|แรก)\s*(?:ดู|แค่|เฉพาะ)?\s*(\d{1,4})\s*(?:งาน|ใบ|รายการ|อันดับ|อัน|แถว|เครื่อง)"
+    r"|(\d{1,4})\s*(?:งาน|ใบ|รายการ|อันดับ|อัน|แถว)\s*(?:ล่าสุด|แรก|สุดท้าย)"
+    r"|\btop\s*(\d{1,4})",
+    re.IGNORECASE)
+
+
+def wants_top(question: str) -> int | None:
+    m = _TOP_RE.search((question or "").strip())
+    n = int(m.group(1) or m.group(2) or m.group(3)) if m else 0
+    return n if 0 < n < FULL_MAX else None
 
 
 # ── safe values for OPENQUERY (it takes no parameters) ──────────────────────
@@ -346,6 +368,9 @@ def effective_range(p: dict, today: dt.date) -> tuple[dt.date, dt.date]:
         return p.get("date_from") or today - dt.timedelta(days=back), min(p.get("date_to") or today, today)
     if kind == "qc":
         return p.get("date_from") or today - dt.timedelta(days=7), min(p.get("date_to") or today, today)
+    if kind == "production":   # "วันนี้มีงานไหนผลิตบ้าง": one day unless a range is asked
+        d_from = p.get("date_from") or p.get("date_to") or today
+        return d_from, max(p.get("date_to") or d_from, d_from)
     return p.get("date_from") or today, p.get("date_to") or today + dt.timedelta(days=7)
 
 
@@ -380,8 +405,7 @@ def due_queries(p: dict, today: dt.date) -> tuple[str, str]:
         OUTER APPLY (SELECT SUM(fp.qty_pieces) AS issued FROM mi.dbo.FG_Product_Pallet fp WITH (NOLOCK)
                      WHERE fp.job_id = m.jobid AND fp.issue_status = 1) f
         WHERE {w}"""
-    top = FULL_MAX if p.get("full_list") else MAX_ROWS
-    rows = (f"SELECT TOP {top} m.jobid, m.job_name, c.custName, m.qty1, m.due1, m.printDate, "
+    rows = (f"SELECT TOP {FULL_MAX} m.jobid, m.job_name, c.custName, m.qty1, m.due1, m.printDate, "
             f"{_SHIPPED} AS delivered {base} ORDER BY {order}")
     # no_record: neither a docket nor an issued pallet — the system can't tell whether those
     # are still to ship or went out some way it doesn't record (most overdue samples, 2026-11-18)
@@ -471,6 +495,90 @@ def customer_jobs(p: dict, today: dt.date | None = None) -> dict:
             "customers": sorted(names.items(), key=lambda kv: -kv[1]), "capped": len(rows) >= FULL_MAX}
 
 
+# ── 4c: production by day and the machine plan ("วันนี้มีงานไหนผลิตบ้าง") ────
+# Actual = time-sheet items started in the range, by machine and job — the job
+# reached as in the single-job lookup (header_jobid, machine plan, handwork,
+# packing), whose per-machine totals match the MI JOB SUMMARY. Plan = the machine
+# plan. Days up to today show what was produced; today and later show the plan
+# (today shows both). Quantities are in each machine's own unit (sheets on a
+# press, pieces after die-cutting…), so they are never summed across machines.
+_PROD_JOB = "COALESCE(NULLIF(h.header_jobid, ''), mp.jobid, sm.JobID, sp.jobID)"
+
+
+def production_queries(p: dict, today: dt.date) -> dict[str, str]:
+    kw = safe_keyword(p.get("keyword"))
+    d_from, d_to = effective_range(dict(p, kind="production"), today)
+    out: dict[str, str] = {}
+    if d_from <= today:
+        a_to = min(d_to, today)
+        where = [f"i.startTime >= '{_day(d_from)}'", f"i.startTime < '{_day(a_to + dt.timedelta(days=1))}'",
+                 f"{_PROD_JOB} IS NOT NULL"]
+        if kw:
+            where.append(f"(mc.machine_name LIKE N'%{kw}%' OR h.machine_id = '{kw}' OR m.job_name LIKE N'%{kw}%' "
+                         f"OR c.custName LIKE N'%{kw}%' OR {_PROD_JOB} = '{kw}')")
+        base = f"""FROM mi.dbo.timesheet_item i WITH (NOLOCK)
+            JOIN mi.dbo.timesheet_header h WITH (NOLOCK) ON h.header_id = i.header_id
+            LEFT JOIN mi.dbo.machine_planning mp WITH (NOLOCK) ON mp.id = h.plan_id
+            LEFT JOIN mi.dbo.Si_jobopen_man sm WITH (NOLOCK) ON sm.id = h.handwork_plan_id
+            LEFT JOIN mi.dbo.Si_jobopen_packing sp WITH (NOLOCK) ON sp.id = h.packing_plan_id
+            LEFT JOIN mi.dbo.mi m WITH (NOLOCK) ON m.jobid = {_PROD_JOB}
+            LEFT JOIN mi.dbo.customer c WITH (NOLOCK) ON c.custID = m.custid
+            LEFT JOIN mi.dbo.machine mc WITH (NOLOCK) ON mc.machine_id = h.machine_id
+            WHERE {' AND '.join(where)}"""
+        out["actual"] = f"""SELECT TOP {FULL_MAX} h.machine_id, MAX(mc.machine_name) AS machine_name,
+                {_PROD_JOB} AS jobid, MAX(CONVERT(nvarchar(300), m.job_name)) AS job_name,
+                MAX(c.custName) AS custName, MIN(i.startTime) AS first_start, MAX(i.endTime) AS last_end,
+                SUM(i.qty) AS qty, SUM(i.waste) AS waste
+            {base} GROUP BY h.machine_id, {_PROD_JOB}
+            ORDER BY MAX(mc.machine_name), MIN(i.startTime)"""
+        out["actual_machines"] = f"""SELECT h.machine_id, MAX(mc.machine_name) AS machine_name,
+                COUNT(DISTINCT {_PROD_JOB}) AS jobs, SUM(i.qty) AS qty, SUM(i.waste) AS waste
+            {base} GROUP BY h.machine_id ORDER BY MAX(mc.machine_name)"""
+        out["actual_jobs"] = f"SELECT COUNT(DISTINCT {_PROD_JOB}) AS n {base}"
+    if d_to >= today:
+        p_from = max(d_from, today)
+        where = [f"pl.plan_date >= '{_day(p_from)}'", f"pl.plan_date < '{_day(d_to + dt.timedelta(days=1))}'",
+                 "pl.machine_id IS NOT NULL", "pl.machine_id <> ''"]
+        if kw:
+            where.append(f"(mc.machine_name LIKE N'%{kw}%' OR pl.machine_id = '{kw}' OR m.job_name LIKE N'%{kw}%' "
+                         f"OR c.custName LIKE N'%{kw}%' OR pl.jobid = '{kw}')")
+        base = f"""FROM mi.dbo.machine_planning pl WITH (NOLOCK)
+            LEFT JOIN mi.dbo.machine mc WITH (NOLOCK) ON mc.machine_id = pl.machine_id
+            LEFT JOIN mi.dbo.mi m WITH (NOLOCK) ON m.jobid = pl.jobid
+            LEFT JOIN mi.dbo.customer c WITH (NOLOCK) ON c.custID = m.custid
+            WHERE {' AND '.join(where)}"""
+        out["plan"] = f"""SELECT TOP {FULL_MAX} CONVERT(varchar(10), pl.plan_date, 120) AS plan_date, pl.machine_id,
+                MAX(mc.machine_name) AS machine_name, pl.jobid, MAX(CONVERT(nvarchar(300), m.job_name)) AS job_name,
+                MAX(c.custName) AS custName, COUNT(*) AS rounds
+            {base} GROUP BY CONVERT(varchar(10), pl.plan_date, 120), pl.machine_id, pl.jobid
+            ORDER BY CONVERT(varchar(10), pl.plan_date, 120), MAX(mc.machine_name), pl.jobid"""
+        out["plan_machines"] = f"""SELECT pl.machine_id, MAX(mc.machine_name) AS machine_name,
+                COUNT(DISTINCT pl.jobid) AS jobs
+            {base} GROUP BY pl.machine_id ORDER BY MAX(mc.machine_name)"""
+        out["plan_jobs"] = f"SELECT COUNT(DISTINCT pl.jobid) AS n {base}"
+    return out
+
+
+def production(p: dict, today: dt.date | None = None) -> dict:
+    today = today or _bangkok_today()
+    d_from, d_to = effective_range(dict(p, kind="production"), today)
+    qs = production_queries(p, today)
+    out: dict = {"actual": [], "plan": [], "actual_machines": [], "plan_machines": [], "today": today}
+    with session() as s:
+        for key in ("actual", "actual_machines", "plan", "plan_machines"):
+            if key in qs:
+                out[key] = s.run(qs[key])
+        for key in ("actual_jobs", "plan_jobs"):
+            if key in qs:
+                out[key] = int((s.run(qs[key]) or [{}])[0].get("n") or 0)
+    if "actual" in qs:
+        out["actual_range"] = (d_from, min(d_to, today))
+    if "plan" in qs:
+        out["plan_range"] = (max(d_from, today), d_to)
+    out["rows"] = out["actual"] + out["plan"]
+    return out
+
+
 # ── 5: machine repairs ──────────────────────────────────────────────────────
 
 def repair_queries(p: dict, today: dt.date) -> tuple[str, str]:
@@ -489,7 +597,7 @@ def repair_queries(p: dict, today: dt.date) -> tuple[str, str]:
               f"GROUP BY {REPAIR_STAGE_SQL}")
     if status in {"open", "done", "cancelled"}:
         where.append({"open": _OPEN_SQL, "done": "r.ma_status = 1", "cancelled": "r.ma_status = 2"}[status])
-    rows = (f"SELECT TOP {FULL_MAX if p.get('full_list') else MAX_ROWS} r.ma_id, r.notify_datetime, r.need_datetime, r.machine_id, m.machine_name, "
+    rows = (f"SELECT TOP {FULL_MAX} r.ma_id, r.notify_datetime, r.need_datetime, r.machine_id, m.machine_name, "
             f"{REPAIR_STAGE_SQL} AS stage, r.ma_complete_date, "
             f"LEFT(CAST(r.ma_remark AS nvarchar(max)), 200) AS problem, "
             f"LEFT(CAST(r.ma_solution_ma AS nvarchar(max)), 200) AS solution {joins} WHERE {' AND '.join(where)} "
@@ -556,8 +664,8 @@ def _bangkok_today() -> dt.date:
 
 
 _PLAN_PROMPT = (
-    "คุณเป็นตัวแยกคำสั่งของ chatbot ภายในโรงพิมพ์ ระบบดูข้อมูลโรงงานได้ 5 แบบ ตอบ JSON เท่านั้น:\n"
-    '{"kind": "due"|"overdue"|"repairs"|"qc"|"customer"|"none", "date_from": "YYYY-MM-DD"|null, '
+    "คุณเป็นตัวแยกคำสั่งของ chatbot ภายในโรงพิมพ์ ระบบดูข้อมูลโรงงานได้ 6 แบบ ตอบ JSON เท่านั้น:\n"
+    '{"kind": "due"|"overdue"|"repairs"|"qc"|"customer"|"production"|"none", "date_from": "YYYY-MM-DD"|null, '
     '"date_to": "YYYY-MM-DD"|null, "keyword": string|null, "status": "open"|"done"|"cancelled"|"any"}\n'
     "- due: งานที่ถึงกำหนดส่ง/ต้องส่งในช่วงเวลาหนึ่ง (เช่น 'สัปดาห์นี้มีงานต้องส่งกี่งาน')\n"
     "- overdue: งานที่เลยกำหนดส่งแล้วแต่ยังส่งไม่ครบ\n"
@@ -567,6 +675,10 @@ _PLAN_PROMPT = (
     "'ลูกค้า X มีงานค้างอะไรบ้าง', 'งาน Weber ตอนนี้เป็นยังไง') — keyword = ชื่อลูกค้าหรือแบรนด์ (ต้องมี) · "
     "ถ้าถามเรื่องใบประเมินราคา/ราคา/เคาะราคาของลูกค้า ให้ตอบ none · ถ้าถามงานต้องส่งหรือเลยกำหนดของลูกค้า "
     "ให้ใช้ due/overdue พร้อม keyword\n"
+    "- production: งานที่ผลิตจริงหรือแผนผลิตในวันหรือช่วงที่ถาม ทั้งโรงงานหรือรายเครื่อง (เช่น 'วันนี้มีงานไหนผลิตบ้าง', "
+    "'เมื่อวานเครื่อง L444 ผลิตอะไร ได้เท่าไร', 'พรุ่งนี้มีแผนผลิตอะไรบ้าง', 'สัปดาห์นี้เครื่องไหนเดินงานอะไร', "
+    "'วันนี้ของเสียจากการผลิตเครื่องไหนเยอะ') — keyword = ชื่อเครื่อง ลูกค้า หรือชื่องาน ถ้ามี · "
+    "ไม่ระบุวัน → null ทั้งคู่ (ระบบใช้วันนี้) · ผลตรวจ QC ให้ใช้ qc · สถานะการผลิตของเลขงานเดียวไม่ใช่ production\n"
     "- none: อย่างอื่น เช่น ถามวิธีซ่อม ความรู้ทั่วไป ขอให้เขียน/คำนวณ หรือไม่ได้ถามข้อมูลที่บันทึกในระบบ\n"
     "วันที่ (รวมวันสุดท้าย) ใช้ตามนี้: {anchors}. พ.ศ. ให้ลบ 543. ไม่ระบุช่วง → null ทั้งคู่\n"
     "keyword: ชื่อเครื่อง ชื่อลูกค้า ชื่องาน หรือเลขงาน ที่ผู้ใช้ต้องการกรอง ไม่มี → null\n"
@@ -595,7 +707,7 @@ def _clean_plan(data: dict) -> dict | None:
     if not isinstance(data, dict):
         return None
     kind = str(data.get("kind") or "none").lower()
-    if kind not in {"due", "overdue", "repairs", "qc", "customer"}:
+    if kind not in {"due", "overdue", "repairs", "qc", "customer", "production"}:
         return None
     if kind == "customer" and not safe_keyword(data.get("keyword")):
         return None             # every open job of every customer is not an answer
@@ -645,6 +757,7 @@ def plan(question: str, previous: str = "") -> tuple[dict | None, dict]:
     if p is not None:
         p["full_list"] = wants_all(question)
         p["show_list"] = p["full_list"] or wants_list(question)
+        p["limit"] = None if p["full_list"] else wants_top(question)
     return p, usage
 
 
@@ -653,6 +766,8 @@ def run_plan(p: dict) -> dict:
         return due_jobs(p)
     if p["kind"] == "customer":
         return customer_jobs(p)
+    if p["kind"] == "production":
+        return production(p)
     if p["kind"] == "repairs":
         return repairs(p)
     return qc_overview(p)
@@ -807,13 +922,15 @@ def _cell(v, width: int = 60) -> str:
 def ops_table(p: dict, data: dict) -> str:
     """The list part of a due-date / repair answer as a Markdown table, built in
     code — a model-written table lost its |---| line on prod (2026-11-18).
-    Up to 15 rows, in the order the query gave them — every row fetched when
-    the user asked for everything (full_list)."""
+    Every row fetched (up to FULL_MAX), in the order the query gave them —
+    fewer only when the user asked for a number ("ขอ 10 งาน")."""
     kind = p.get("kind")
     rows = (data or {}).get("rows") or []
+    if kind == "production" and p.get("show_list") is not False:
+        return _production_table(p, data or {})
     if kind not in {"due", "overdue", "repairs", "customer"} or not rows or p.get("show_list") is False:
         return ""
-    shown = rows if p.get("full_list") else rows[:15]
+    shown = rows[:p["limit"]] if p.get("limit") else rows
     if kind == "customer":
         total = (data or {}).get("count") or len(rows)
         head = ("| เลขงาน | ชื่องาน | ลูกค้า | สั่ง | ส่งแล้ว | ผลิตล่าสุด | กำหนดส่ง | สถานะ |\n"
@@ -838,8 +955,38 @@ def ops_table(p: dict, data: dict) -> str:
     if total > len(shown):
         title = f"**รายการ {len(shown):,} จากทั้งหมด {total:,}**\n\n"
     else:
-        title = f"**รายการทั้งหมด {total:,}**\n\n" if p.get("full_list") else ""
+        title = f"**รายการทั้งหมด {total:,}**\n\n"
     return title + head + "\n" + "\n".join(body)
+
+
+def _span(a: dt.date, b: dt.date) -> str:
+    return _day(a) if a == b else f"{_day(a)} ถึง {_day(b)}"
+
+
+def _production_table(p: dict, data: dict) -> str:
+    """Two tables: what was produced (time sheets) and what is planned (machine plan)."""
+    lim = p.get("limit")
+    parts = []
+    act = data.get("actual") or []
+    if act:
+        shown = act[:lim] if lim else act
+        title = (f"ผลิตจริง {_span(*data['actual_range'])} · รายการ {len(shown):,} จากทั้งหมด {len(act):,}"
+                 if len(act) > len(shown) else f"ผลิตจริง {_span(*data['actual_range'])} · ทั้งหมด {len(act):,} รายการ")
+        body = [f"| {_cell(r.get('machine_name') or r.get('machine_id'), 30)} | {_cell(r.get('jobid'), 14)} | "
+                f"{_cell(r.get('job_name'))} | {_cell(r.get('custName'), 40)} | {_n(r.get('qty'))} | {_n(r.get('waste'))} | "
+                f"{_when(r.get('first_start'))} | {_when(r.get('last_end'))} |" for r in shown]
+        parts.append(f"**{title}**\n\n| เครื่อง | เลขงาน | ชื่องาน | ลูกค้า | ยอดที่บันทึก | เสีย | เริ่ม | ล่าสุด |\n"
+                     "|---|---|---|---|---:|---:|---|---|\n" + "\n".join(body))
+    pln = data.get("plan") or []
+    if pln:
+        shown = pln[:lim] if lim else pln
+        title = (f"แผนผลิต {_span(*data['plan_range'])} · รายการ {len(shown):,} จากทั้งหมด {len(pln):,}"
+                 if len(pln) > len(shown) else f"แผนผลิต {_span(*data['plan_range'])} · ทั้งหมด {len(pln):,} รายการ")
+        body = [f"| {_cell(r.get('plan_date'), 10)} | {_cell(r.get('machine_name') or r.get('machine_id'), 30)} | "
+                f"{_cell(r.get('jobid'), 14)} | {_cell(r.get('job_name'))} | {_cell(r.get('custName'), 40)} |" for r in shown]
+        parts.append(f"**{title}**\n\n| วันที่ | เครื่อง | เลขงาน | ชื่องาน | ลูกค้า |\n|---|---|---|---|---|\n"
+                     + "\n".join(body))
+    return "\n\n".join(parts)
 
 
 def _by_week(by_day: list[tuple[str, int]], d_from: dt.date, d_to: dt.date) -> list[tuple[str, str, int]]:
@@ -855,13 +1002,50 @@ def _by_week(by_day: list[tuple[str, int]], d_from: dt.date, d_to: dt.date) -> l
     return [(_day(max(m, d_from)), _day(min(m + dt.timedelta(days=6), d_to)), n) for m, n in sorted(weeks.items())]
 
 
+def _production_lines(p: dict, data: dict, kw: str) -> list[str]:
+    today = data.get("today") or _bangkok_today()
+    out = [f"เรื่อง: การผลิตของโรงงาน{kw}",
+           "(ยอดเป็นหน่วยของแต่ละเครื่อง เช่น แผ่นพิมพ์ หรือ ชิ้น — ห้ามรวมยอดข้ามเครื่อง ห้ามเรียกว่าจำนวนชิ้นของงาน)"]
+    if data.get("actual_range"):
+        a1, a2 = data["actual_range"]
+        now = f" (ถึงเวลา {_bangkok_now():%H:%M})" if a2 == today else ""
+        out.append(f"ผลิตจริงตามใบบันทึกการผลิต {_span(a1, a2)}{now}: {data.get('actual_jobs', 0)} งาน "
+                   f"บน {len(data.get('actual_machines') or [])} เครื่อง")
+        if data.get("actual_machines"):
+            out.append("แยกตามเครื่อง (เขียนเป็นข้อย่อย ข้อละบรรทัด):")
+            out += [f"- {m.get('machine_name') or m.get('machine_id')}: {m.get('jobs') or 0} งาน · "
+                    f"ยอดที่บันทึก {_n(m.get('qty'))} · เสีย {_n(m.get('waste'))}" for m in data["actual_machines"]]
+        else:
+            out.append("(ยังไม่มีบันทึกการผลิตในช่วงนี้ — บอกผู้ใช้ตรง ๆ)")
+    if data.get("plan_range"):
+        p1, p2 = data["plan_range"]
+        out.append(f"แผนผลิตตามแผนเครื่องจักร {_span(p1, p2)}: {data.get('plan_jobs', 0)} งาน "
+                   f"บน {len(data.get('plan_machines') or [])} เครื่อง")
+        if data.get("plan_machines"):
+            out.append("แยกตามเครื่อง (เขียนเป็นข้อย่อย ข้อละบรรทัด):")
+            out += [f"- {m.get('machine_name') or m.get('machine_id')}: {m.get('jobs') or 0} งาน"
+                    for m in data["plan_machines"]]
+        else:
+            out.append("(ยังไม่มีแผนผลิตในช่วงนี้)")
+    if len(data.get("actual") or []) + len(data.get("plan") or []) > MAX_ROWS:
+        out.append("(ข้อมูลประกอบด้านล่างเป็นบางส่วน — เป็นข้อมูลภายใน ห้ามบอกผู้ใช้ว่าระบบแสดงหรือดึงได้แค่กี่รายการ "
+                   "ตารางที่ระบบแนบมีครบ)")
+    out += [f"- ผลิตจริง | {r.get('machine_name') or r.get('machine_id')} | {r.get('jobid')} | {r.get('job_name') or '-'} | "
+            f"ลูกค้า: {r.get('custName') or '-'} | ยอด {_n(r.get('qty'))} | เสีย {_n(r.get('waste'))} | "
+            f"{_when(r.get('first_start'))} ถึง {_when(r.get('last_end'))}" for r in (data.get("actual") or [])[:MAX_ROWS]]
+    out += [f"- แผน {r.get('plan_date')} | {r.get('machine_name') or r.get('machine_id')} | {r.get('jobid')} | "
+            f"{r.get('job_name') or '-'} | ลูกค้า: {r.get('custName') or '-'}"
+            for r in (data.get("plan") or [])[:MAX_ROWS // 2]]
+    return out
+
+
 def ops_context(p: dict, data: dict, today: dt.date | None = None) -> str:
     d_from, d_to = effective_range(p, today or _bangkok_today())
     rng = f"{_day(d_from)} ถึง {_day(d_to)}"
     kw = f" · คำค้น: {p['keyword']}" if p.get("keyword") else ""
     lines = [_head()]
     rows = (data.get("rows") or [])[:MAX_ROWS]   # a full list goes to the table, not to the model
-    if p.get("kind") in {"due", "overdue", "repairs", "customer"} and data.get("rows"):
+    if p.get("kind") in {"due", "overdue", "repairs", "customer", "production"} and data.get("rows"):
         if p.get("full_list"):
             lines.append("(ผู้ใช้ขอดูรายการทั้งหมด — ระบบจะแนบตารางครบทุกรายการต่อท้ายคำตอบให้เอง และผู้ใช้กดปุ่ม Excel "
                          "ใต้คำตอบเพื่อโหลดเป็นไฟล์ได้: ตอบสั้น ๆ ไม่เกิน 2 ประโยคว่ามีกี่รายการ ห้ามเขียนตาราง "
@@ -929,6 +1113,8 @@ def ops_context(p: dict, data: dict, today: dt.date | None = None) -> str:
                          f"สั่ง {_n(r.get('qty1'))} | ส่งแล้ว {_n(r.get('delivered') or 0)} | "
                          f"ผลิตล่าสุด {_when(r.get('last_prod'), False)} | กำหนดส่ง {r.get('due1') or '-'} | "
                          f"สถานะ: {CUSTOMER_STAGE.get(r.get('stage'), '-')}{' (เลยกำหนด)' if r.get('late') else ''}")
+    elif p["kind"] == "production":
+        lines += _production_lines(p, data, kw)
     elif p["kind"] == "repairs":
         c = data["counts"]
         open_n = sum(c.get(s, 0) for s in OPEN_STAGES)

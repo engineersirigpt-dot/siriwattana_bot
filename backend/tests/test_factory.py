@@ -152,6 +152,60 @@ def test_plan_is_cleaned_and_dates_anchor_on_bangkok_week():
     assert "เดือนนี้ = 2026-11-01 ถึง 2026-11-30" in a
 
 
+@pytest.mark.parametrize("q", ["วันนี้มีงานไหนผลิตบ้าง", "เมื่อวานเครื่อง L444 ผลิตอะไร ได้กี่ชิ้น",
+                               "พรุ่งนี้มีแผนผลิตอะไรบ้าง", "สัปดาห์นี้เครื่องไหนเดินงานอะไร"])
+def test_production_questions_reach_the_planner(q):
+    # prod 2026-12-03: "วันนี้มีงานไหนผลิตบ้าง" went to the plain AI, which asked back and suggested an "ERP/MES"
+    assert fx.mentions_ops(q) and not fx.looks_like_job_followup(q)
+
+
+def test_production_queries():
+    today = dt.date(2026, 12, 3)
+    qs = fx.production_queries({"kind": "production", "keyword": "L444'; --"}, today)
+    assert set(qs) == {"actual", "actual_machines", "actual_jobs", "plan", "plan_machines", "plan_jobs"}   # today: both
+    a = qs["actual"]
+    assert "i.startTime >= '2026-12-03'" in a and "i.startTime < '2026-12-04'" in a
+    # the job as in the single-job lookup: job, machine plan, handwork, packing time sheets
+    assert "COALESCE(NULLIF(h.header_jobid, ''), mp.jobid, sm.JobID, sp.jobID)" in a
+    assert "Si_jobopen_man sm" in a and "Si_jobopen_packing sp" in a and "IS NOT NULL" in a
+    assert "mc.machine_name LIKE N'%L444 --%'" in a and "';" not in a.split("N'%")[1]
+    assert "pl.plan_date >= '2026-12-03'" in qs["plan"] and "pl.plan_date < '2026-12-04'" in qs["plan"]
+    # a past day: produced only · a later day: planned only
+    past = fx.production_queries({"kind": "production", "date_from": dt.date(2026, 12, 2)}, today)
+    assert set(past) == {"actual", "actual_machines", "actual_jobs"} and "i.startTime < '2026-12-03'" in past["actual"]
+    ahead = fx.production_queries({"kind": "production", "date_from": dt.date(2026, 12, 4)}, today)
+    assert set(ahead) == {"plan", "plan_machines", "plan_jobs"}
+    week = fx.production_queries({"kind": "production", "date_from": dt.date(2026, 11, 30),
+                                  "date_to": dt.date(2026, 12, 6)}, today)
+    assert "i.startTime < '2026-12-04'" in week["actual"] and "pl.plan_date >= '2026-12-03'" in week["plan"]
+    assert fx._clean_plan({"kind": "production"})["kind"] == "production"
+
+
+def test_production_answer():
+    today = dt.date(2026, 12, 3)
+    data = {"today": today, "actual_range": (today, today), "plan_range": (today, today), "actual_jobs": 2, "plan_jobs": 3,
+            "actual": [{"machine_name": "L444APC", "jobid": "J82602903", "job_name": "กล่อง", "custName": "IMAGO",
+                        "qty": 12000, "waste": 150, "first_start": dt.datetime(2026, 12, 3, 8, 5),
+                        "last_end": dt.datetime(2026, 12, 3, 11, 40)}],
+            "actual_machines": [{"machine_name": "L444APC", "jobs": 2, "qty": 15000, "waste": 200}],
+            "plan": [{"plan_date": "2026-12-03", "machine_name": "L444APC", "jobid": "J82602903", "job_name": "กล่อง",
+                      "custName": "IMAGO"}],
+            "plan_machines": [{"machine_name": "L444APC", "jobs": 3}]}
+    data["rows"] = data["actual"] + data["plan"]
+    p = {"kind": "production", "keyword": None, "show_list": True}
+    text = fx.ops_context(p, data, today=today)
+    assert "ผลิตจริงตามใบบันทึกการผลิต 2026-12-03 (ถึงเวลา" in text and "2 งาน บน 1 เครื่อง" in text
+    assert "- L444APC: 2 งาน · ยอดที่บันทึก 15,000 · เสีย 200" in text and "- L444APC: 3 งาน" in text
+    assert "ห้ามรวมยอดข้ามเครื่อง" in text and "ระบบจะแนบตารางรายการต่อท้ายคำตอบให้เอง" in text
+    table = fx.ops_table(p, data)
+    assert table.startswith("**ผลิตจริง 2026-12-03 · ทั้งหมด 1 รายการ**")
+    assert "| L444APC | J82602903 | กล่อง | IMAGO | 12,000 | 150 | 2026-12-03 08:05 | 2026-12-03 11:40 |" in table
+    assert "**แผนผลิต 2026-12-03 · ทั้งหมด 1 รายการ**" in table and "| 2026-12-03 | L444APC | J82602903 |" in table
+    empty = fx.ops_context(p, {"today": today, "actual_range": (today, today), "actual": [], "actual_machines": [],
+                               "actual_jobs": 0, "rows": []}, today=today)
+    assert "ยังไม่มีบันทึกการผลิตในช่วงนี้" in empty
+
+
 @pytest.mark.parametrize("q", ["สัปดาห์นี้มีงานต้องส่งกี่งาน", "งานไหนเลยกำหนดส่งบ้าง", "เครื่องไหนค้างซ่อมอยู่",
                                "เดือนนี้ QC เจอปัญหาอะไรบ่อย", "งานของลูกค้า IMAGO ถึงไหนบ้าง",
                                "ลูกค้าโชติวัฒน์มีงานค้างอะไรบ้าง", "งาน Weber ตอนนี้เป็นยังไง",
@@ -348,7 +402,7 @@ def test_customer_context():
     none = fx.ops_context(p, {"rows": [], "count": 0, "late": 0, "stages": {}, "customers": []}, today=TODAY)
     assert "ชื่อที่ถามไม่ตรงกับชื่อในระบบ" in none and "สถานะ (" not in none
     table = fx.ops_table(p, {"rows": rows * 20, "count": 45})
-    assert table.startswith("**รายการ 15 จากทั้งหมด 45**\n\n| เลขงาน | ชื่องาน | ลูกค้า | สั่ง | ส่งแล้ว | ผลิตล่าสุด |")
+    assert table.startswith("**รายการ 20 จากทั้งหมด 45**\n\n| เลขงาน | ชื่องาน | ลูกค้า | สั่ง | ส่งแล้ว | ผลิตล่าสุด |")
     assert "| J82602753 | กล่อง | IMAGO A | 5,000 | 2,000 | 2026-11-09 | 2026-11-10 | ส่งแล้วบางส่วน · เลยกำหนด |" in table
 
 
@@ -467,7 +521,7 @@ def test_ops_tables_are_built_in_code():
     many = [{"ma_id": f"MR{i}", "stage": "assigned"} for i in range(40)]
     title = fx.ops_table({"kind": "repairs", "status": "open"},
                          {"counts": {"assigned": 133, "done": 597, "cancelled": 94}, "rows": many})
-    assert title.startswith("**รายการ 15 จากทั้งหมด 133**")
+    assert title.startswith("**รายการ 40 จากทั้งหมด 133**") and title.count("| MR") == 40   # every row fetched
     assert "ณรงค์ศักดิ์" not in rep and "จากทั้งหมด" not in rep
     assert fx.ops_table({"kind": "qc"}, {"rows": [{"x": 1}]}) == ""
     # a check on the last answer ("มีเยอะขนาดนั้นเลยหรอ") gets no table again
@@ -525,12 +579,32 @@ def test_a_full_list_fetches_and_shows_every_row():
          "status": "any", "full_list": True}
     assert fx.due_queries(p, dt.date(2026, 11, 18))[0].startswith("SELECT TOP 1000 ")
     assert fx.repair_queries(dict(p, kind="repairs"), dt.date(2026, 11, 18))[0].startswith("SELECT TOP 1000 ")
-    assert fx.due_queries(dict(p, full_list=False), dt.date(2026, 11, 18))[0].startswith(f"SELECT TOP {fx.MAX_ROWS} ")
+    # every row without "ทั้งหมด" too (owner, 2026-12-03); the model still sees MAX_ROWS
+    assert fx.due_queries(dict(p, full_list=False), dt.date(2026, 11, 18))[0].startswith("SELECT TOP 1000 ")
+    assert fx.repair_queries(dict(p, kind="repairs", full_list=False), dt.date(2026, 11, 18))[0].startswith(
+        "SELECT TOP 1000 ")
     rows = [{"jobid": f"J{i}", "job_name": "x", "qty1": 1, "due1": "2026-11-19"} for i in range(229)]
     table = fx.ops_table(p, {"count": 229, "rows": rows})
     assert table.startswith("**รายการทั้งหมด 229**") and table.count("| J") == 229
     text = fx.ops_context(p, {"count": 229, "rows": rows, "by_day": []}, dt.date(2026, 11, 18))
     assert "ผู้ใช้ขอดูรายการทั้งหมด" in text and text.count("- J") == fx.MAX_ROWS   # the model sees MAX_ROWS
+
+
+def test_tables_show_every_row_unless_a_number_is_asked():
+    rows = [{"jobid": f"J{i}", "job_name": "x", "qty1": 1, "due1": "2026-11-19"} for i in range(60)]
+    every = fx.ops_table({"kind": "due"}, {"count": 60, "rows": rows})
+    assert every.startswith("**รายการทั้งหมด 60**") and every.count("| J") == 60
+    five = fx.ops_table({"kind": "due", "limit": 5}, {"count": 60, "rows": rows})
+    assert five.startswith("**รายการ 5 จากทั้งหมด 60**") and five.count("| J") == 5
+
+
+@pytest.mark.parametrize("q, n", [
+    ("ขอ 10 งานล่าสุด", 10), ("แค่ 5 รายการ", 5), ("top 20", 20), ("10 งานแรก", 10), ("ขอดู 3 ใบ", 3),
+    ("ขอดูรายการทั้งหมด", None), ("เดือนนี้มีงานเคาะราคาแล้วกี่งาน", None), ("งาน 26110209 ถึงไหน", None),
+    ("ภายใน 7 วันมีงานต้องส่งไหม", None),
+])
+def test_the_number_rule(q, n):
+    assert fx.wants_top(q) == n
 
 
 def test_a_model_table_without_its_separator_is_repaired():
