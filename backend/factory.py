@@ -56,7 +56,9 @@ OPS_TRIGGER_RE = re.compile(
     r"(?:วันนี้|เมื่อวาน|พรุ่งนี้|มะรืน|สัปดาห์|อาทิตย์|เดือนนี้|ตอนนี้|เช้านี้|เมื่อคืน|กะ).{0,25}"
     r"(?:ผลิต|เดินเครื่อง|เดินงาน|รันงาน|พิมพ์งาน)|(?:ผลิต|เดินเครื่อง|เดินงาน).{0,25}"
     r"(?:วันนี้|เมื่อวาน|พรุ่งนี้|อะไรบ้าง|งานไหน|กี่งาน)|แผนผลิต|แผนการผลิต|แผนเครื่อง|คิวเครื่อง|ยอดผลิต|"
-    r"ผลิตได้|เครื่อง(?:ไหน)?(?:ที่)?หยุด|หยุดเครื่อง|dashboard|แดชบอร์ด",
+    r"ผลิตได้|เครื่อง(?:ไหน)?(?:ที่)?หยุด|หยุดเครื่อง|dashboard|แดชบอร์ด|"
+    # jobs opened: "JOB ที่ถูกเปิดเมื่อวันที่ 2 ธันวา มีกี่ job" went to the plain AI (prod 2026-12-04)
+    r"(?:งาน|job|จ๊อบ).{0,20}(?:เปิด|สร้าง)|(?:เปิด|สร้าง)(?:งาน|job|จ๊อบ)|เปิดใหม่",
     re.IGNORECASE,
 )
 
@@ -118,7 +120,8 @@ _THIS_JOB_RE = re.compile(r"งานนี้|งานนั้น|จ๊อ�
 _MANY_JOBS_RE = re.compile(r"กี่งาน|กี่จ๊อบ|กี่\s*job|งานไหน|มีงาน|งานที่|ทุกงาน|งานทั้งหมด|งานของ|งานลูกค้า|"
                            r"แผนผลิต|แผนการผลิต|มีแผน|ผลิตอะไรบ้าง|ผลิตงานอะไร|ทุกเครื่อง|เครื่องไหน.{0,10}"
                            r"(?:วันนี้|เมื่อวาน|พรุ่งนี้)|(?:วันนี้|เมื่อวาน|พรุ่งนี้|สัปดาห์|อาทิตย์|เดือนนี้).{0,15}"
-                           r"เครื่องไหน|เครื่อง\s*[A-Za-z]{1,6}\s*\d",
+                           r"เครื่องไหน|เครื่อง\s*[A-Za-z]{1,6}\s*\d|job\s*(?:ที่|ไหน)|มี\s*job|ถูกเปิด|ถูกสร้าง|"
+                           r"เปิดใหม่|งานใหม่",
                            re.IGNORECASE)
 
 
@@ -369,7 +372,7 @@ def effective_range(p: dict, today: dt.date) -> tuple[dt.date, dt.date]:
         return p.get("date_from") or today - dt.timedelta(days=back), min(p.get("date_to") or today, today)
     if kind == "qc":
         return p.get("date_from") or today - dt.timedelta(days=7), min(p.get("date_to") or today, today)
-    if kind == "production":   # "วันนี้มีงานไหนผลิตบ้าง": one day unless a range is asked
+    if kind in ("production", "opened"):   # "วันนี้มีงานไหนผลิตบ้าง": one day unless a range is asked
         d_from = p.get("date_from") or p.get("date_to") or today
         return d_from, max(p.get("date_to") or d_from, d_from)
     return p.get("date_from") or today, p.get("date_to") or today + dt.timedelta(days=7)
@@ -595,6 +598,44 @@ def production(p: dict, today: dt.date | None = None) -> dict:
     return out
 
 
+# ── 4d: jobs opened (created) in a day or range ─────────────────────────────
+# By mi.createDate; estimates (docType 'est', the 26xxxxxx numbers) are not jobs.
+# Cancelled ones (flag, or "ยกเลิก" in the name) are listed and counted apart.
+_CANCELLED = "CASE WHEN ISNULL(m.cancelJob, 0) = 1 OR m.job_name LIKE N'%ยกเลิก%' THEN 1 ELSE 0 END"
+
+
+def opened_queries(p: dict, today: dt.date) -> tuple[str, str, str, str]:
+    kw = safe_keyword(p.get("keyword"))
+    d_from, d_to = effective_range(dict(p, kind="opened"), today)
+    where = [f"m.createDate >= '{_day(d_from)}'", f"m.createDate < '{_day(d_to + dt.timedelta(days=1))}'",
+             "ISNULL(m.docType, '') <> 'est'", "ISNULL(m.deleteJob, 0) = 0"]
+    if kw:
+        where.append(f"(c.custName LIKE N'%{kw}%' OR m.job_name LIKE N'%{kw}%' OR m.custid = '{kw}')")
+    base = (f"FROM mi.dbo.mi m WITH (NOLOCK) LEFT JOIN mi.dbo.customer c WITH (NOLOCK) ON c.custID = m.custid "
+            f"WHERE {' AND '.join(where)}")
+    rows = (f"SELECT TOP {FULL_MAX} m.jobid, m.job_name, c.custName, m.qty1, m.due1, m.createDate, "
+            f"{_CANCELLED} AS cancelled {base} ORDER BY m.createDate, m.jobid")
+    summary = f"SELECT COUNT(*) AS n, SUM({_CANCELLED}) AS cancelled {base}"
+    by_day = (f"SELECT CONVERT(varchar(10), m.createDate, 120) AS d, COUNT(*) AS n {base} "
+              "GROUP BY CONVERT(varchar(10), m.createDate, 120) ORDER BY CONVERT(varchar(10), m.createDate, 120)")
+    by_customer = (f"SELECT TOP 10 MAX(c.custName) AS custName, COUNT(*) AS n {base} "
+                   "GROUP BY m.custid ORDER BY COUNT(*) DESC")
+    return rows, summary, by_day, by_customer
+
+
+def opened_jobs(p: dict, today: dt.date | None = None) -> dict:
+    today = today or _bangkok_today()
+    rows_sql, summary_sql, by_day_sql, by_customer_sql = opened_queries(p, today)
+    with session() as s:
+        rows = s.run(rows_sql)
+        summary = (s.run(summary_sql) or [{}])[0]
+        by_day = s.run(by_day_sql)
+        by_customer = s.run(by_customer_sql)
+    return {"rows": rows, "count": int(summary.get("n") or 0), "cancelled": int(summary.get("cancelled") or 0),
+            "by_day": [(str(r.get("d")), int(r.get("n") or 0)) for r in by_day],
+            "by_customer": [((r.get("custName") or "-").strip(), int(r.get("n") or 0)) for r in by_customer]}
+
+
 # ── 5: machine repairs ──────────────────────────────────────────────────────
 
 def repair_queries(p: dict, today: dt.date) -> tuple[str, str]:
@@ -680,8 +721,8 @@ def _bangkok_today() -> dt.date:
 
 
 _PLAN_PROMPT = (
-    "คุณเป็นตัวแยกคำสั่งของ chatbot ภายในโรงพิมพ์ ระบบดูข้อมูลโรงงานได้ 6 แบบ ตอบ JSON เท่านั้น:\n"
-    '{"kind": "due"|"overdue"|"repairs"|"qc"|"customer"|"production"|"none", "date_from": "YYYY-MM-DD"|null, '
+    "คุณเป็นตัวแยกคำสั่งของ chatbot ภายในโรงพิมพ์ ระบบดูข้อมูลโรงงานได้ 7 แบบ ตอบ JSON เท่านั้น:\n"
+    '{"kind": "due"|"overdue"|"repairs"|"qc"|"customer"|"production"|"opened"|"none", "date_from": "YYYY-MM-DD"|null, '
     '"date_to": "YYYY-MM-DD"|null, "keyword": string|null, "status": "open"|"done"|"cancelled"|"running"|"stopped"|"waiting"|"finished"|"not_met"|"any", "shift": "day"|"night"|null}\n'
     "- due: งานที่ถึงกำหนดส่ง/ต้องส่งในช่วงเวลาหนึ่ง (เช่น 'สัปดาห์นี้มีงานต้องส่งกี่งาน')\n"
     "- overdue: งานที่เลยกำหนดส่งแล้วแต่ยังส่งไม่ครบ\n"
@@ -699,6 +740,10 @@ _PLAN_PROMPT = (
     "finished=เสร็จแล้ว, not_met=ไม่ได้ตามแผน, any · shift: day=กะกลางวัน/กะเช้า, night=กะกลางคืน/กะดึก, "
     "null=ทุกกะ · วันทำงานเริ่ม 08:00 ('เมื่อคืน' = กะกลางคืนของเมื่อวาน) · ไม่ระบุวัน → null (วันนี้) · "
     "ผลตรวจ QC ให้ใช้ qc · ใบแจ้งซ่อมให้ใช้ repairs · สถานะของเลขงานเดียวไม่ใช่ production\n"
+    "- opened: งานที่เปิด/สร้างใหม่ในระบบในวันหรือช่วงที่ถาม (เช่น 'JOB ที่ถูกเปิดวันที่ 2 ธ.ค. มีกี่ job', "
+    "'วันนี้มีงานเปิดใหม่อะไรบ้าง', 'สัปดาห์นี้เปิดงานของลูกค้า X กี่งาน') — keyword = ลูกค้าหรือชื่องาน ถ้ามี · "
+    "ไม่ระบุวัน → null ทั้งคู่ (ระบบใช้วันนี้) · ระบุวันเดียว → date_from = date_to = วันนั้น · "
+    "สะกดเดือนผิดเล็กน้อย (เช่น 'ธีวาน') ให้เดาเดือนที่ใกล้ที่สุด · ถามราคา/ใบประเมิน/เคาะราคา ให้ตอบ none\n"
     "- none: อย่างอื่น เช่น ถามวิธีซ่อม ความรู้ทั่วไป ขอให้เขียน/คำนวณ หรือไม่ได้ถามข้อมูลที่บันทึกในระบบ\n"
     "วันที่ (รวมวันสุดท้าย) ใช้ตามนี้: {anchors}. พ.ศ. ให้ลบ 543. ไม่ระบุช่วง → null ทั้งคู่\n"
     "keyword: ชื่อเครื่อง ชื่อลูกค้า ชื่องาน หรือเลขงาน ที่ผู้ใช้ต้องการกรอง ไม่มี → null\n"
@@ -727,7 +772,7 @@ def _clean_plan(data: dict) -> dict | None:
     if not isinstance(data, dict):
         return None
     kind = str(data.get("kind") or "none").lower()
-    if kind not in {"due", "overdue", "repairs", "qc", "customer", "production"}:
+    if kind not in {"due", "overdue", "repairs", "qc", "customer", "production", "opened"}:
         return None
     if kind == "customer" and not safe_keyword(data.get("keyword")):
         return None             # every open job of every customer is not an answer
@@ -772,8 +817,9 @@ def plan(question: str, previous: str = "") -> tuple[dict | None, dict]:
         p, usage = _clean_plan(json.loads(raw)), json.loads(usage)
     except Exception:
         return None, {}
-    if p is not None and p["kind"] == "customer":
-        # "งานของลูกค้า X เคาะราคากี่งาน" belongs to the estimate lookup, whatever the planner says
+    if p is not None and p["kind"] in ("customer", "opened"):
+        # "งานของลูกค้า X เคาะราคากี่งาน", "งานใหม่ที่เคาะราคาแล้ว" belong to the estimate lookup,
+        # whatever the planner says
         import priced_jobs
         if priced_jobs.mentions(question):
             return None, usage
@@ -791,6 +837,8 @@ def run_plan(p: dict) -> dict:
         return customer_jobs(p)
     if p["kind"] == "production":
         return production(p)
+    if p["kind"] == "opened":
+        return opened_jobs(p)
     if p["kind"] == "repairs":
         return repairs(p)
     return qc_overview(p)
@@ -951,10 +999,17 @@ def ops_table(p: dict, data: dict) -> str:
     rows = (data or {}).get("rows") or []
     if kind == "production" and p.get("show_list") is not False:
         return _production_table(p, data or {})
-    if kind not in {"due", "overdue", "repairs", "customer"} or not rows or p.get("show_list") is False:
+    if kind not in {"due", "overdue", "repairs", "customer", "opened"} or not rows or p.get("show_list") is False:
         return ""
     shown = rows[:p["limit"]] if p.get("limit") else rows
-    if kind == "customer":
+    if kind == "opened":
+        total = (data or {}).get("count") or len(rows)
+        head = ("| เลขงาน | ชื่องาน | ลูกค้า | จำนวนสั่ง | กำหนดส่ง | เปิดเมื่อ | หมายเหตุ |\n"
+                "|---|---|---|---:|---|---|---|")
+        body = [f"| {_cell(r.get('jobid'), 14)} | {_cell(r.get('job_name'))} | {_cell(r.get('custName'), 40)} | "
+                f"{_n(r.get('qty1'))} | {_cell(r.get('due1'), 10)} | {_when(r.get('createDate'))} | "
+                f"{'ยกเลิกแล้ว' if r.get('cancelled') else ''} |" for r in shown]
+    elif kind == "customer":
         total = (data or {}).get("count") or len(rows)
         head = ("| เลขงาน | ชื่องาน | ลูกค้า | สั่ง | ส่งแล้ว | ผลิตล่าสุด | กำหนดส่ง | สถานะ |\n"
                 "|---|---|---|---:|---:|---|---|---|")
@@ -1097,7 +1152,7 @@ def ops_context(p: dict, data: dict, today: dt.date | None = None) -> str:
     kw = f" · คำค้น: {p['keyword']}" if p.get("keyword") else ""
     lines = [_head()]
     rows = (data.get("rows") or [])[:MAX_ROWS]   # a full list goes to the table, not to the model
-    if p.get("kind") in {"due", "overdue", "repairs", "customer", "production"} and data.get("rows"):
+    if p.get("kind") in {"due", "overdue", "repairs", "customer", "production", "opened"} and data.get("rows"):
         if p.get("full_list"):
             lines.append("(ผู้ใช้ขอดูรายการทั้งหมด — ระบบจะแนบตารางครบทุกรายการต่อท้ายคำตอบให้เอง และผู้ใช้กดปุ่ม Excel "
                          "ใต้คำตอบเพื่อโหลดเป็นไฟล์ได้: ตอบสั้น ๆ ไม่เกิน 2 ประโยคว่ามีกี่รายการ ห้ามเขียนตาราง "
@@ -1167,6 +1222,25 @@ def ops_context(p: dict, data: dict, today: dt.date | None = None) -> str:
                          f"สถานะ: {CUSTOMER_STAGE.get(r.get('stage'), '-')}{' (เลยกำหนด)' if r.get('late') else ''}")
     elif p["kind"] == "production":
         lines += _production_lines(p, data, kw)
+    elif p["kind"] == "opened":
+        lines += [f"เรื่อง: งานที่เปิดใหม่ในระบบ MI (ตามวันที่สร้างงาน) · ช่วง: {rng}{kw} "
+                  "· ไม่รวมเลขประเมินราคา (เลข 26xxxxxx ไม่ใช่งาน)",
+                  f"พบทั้งหมด: {data['count']} งาน"
+                  + (f" (ในจำนวนนี้ยกเลิกแล้ว {data['cancelled']} งาน)" if data.get("cancelled") else "")]
+        if not data["count"]:
+            lines.append("(ไม่มีงานเปิดใหม่ในช่วงนี้ตามเงื่อนไข — บอกผู้ใช้ตรง ๆ)")
+        if len(data.get("by_day") or []) > 1:
+            lines.append("แยกตามวันที่เปิด (เขียนเป็นข้อย่อย ข้อละบรรทัด):")
+            lines += [f"- {d}: {n} งาน" for d, n in data["by_day"]]
+        if data.get("by_customer"):
+            lines.append("ลูกค้าที่เปิดงานมากที่สุด: " + ", ".join(f"{c} {n} งาน" for c, n in data["by_customer"][:5]))
+        if data["count"] > len(rows):
+            lines.append(f"(ข้อมูลประกอบด้านล่าง: {len(rows)} งานแรก — เป็นข้อมูลภายใน ห้ามบอกผู้ใช้ว่าระบบแสดงหรือ"
+                         "ดึงได้แค่กี่งาน ตารางที่ระบบแนบมีครบ)")
+        for r in rows:
+            lines.append(f"- {r.get('jobid')} | {r.get('job_name') or '-'} | ลูกค้า: {r.get('custName') or '-'} | "
+                         f"สั่ง {_n(r.get('qty1'))} | กำหนดส่ง {r.get('due1') or '-'} | เปิด {_when(r.get('createDate'))}"
+                         f"{' | ยกเลิกแล้ว' if r.get('cancelled') else ''}")
     elif p["kind"] == "repairs":
         c = data["counts"]
         open_n = sum(c.get(s, 0) for s in OPEN_STAGES)

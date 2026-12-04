@@ -390,7 +390,7 @@ export default function AdminPage() {
                   <span className="inline-flex items-center gap-1 bg-purple-100 text-purple-700 px-2.5 py-1 rounded-full">
                     ถูกถาม {p.ask_count} ครั้ง
                   </span>
-                  <span>ล่าสุด: {new Date(p.last_asked_at + "Z").toLocaleString("th-TH")}</span>
+                  <span>ล่าสุด: {thaiDateTime(p.last_asked_at)}</span>
                 </div>
                 <p className="text-content font-medium text-lg mb-3">{p.question}</p>
                 <textarea
@@ -551,7 +551,7 @@ export default function AdminPage() {
                           {s.username}
                         </span>
                         <span>
-                          {new Date(s.updated_at + "Z").toLocaleString("th-TH")}
+                          {thaiDateTime(s.updated_at)}
                         </span>
                       </div>
                       <p className="font-medium text-content truncate">{s.title}</p>
@@ -573,9 +573,7 @@ export default function AdminPage() {
                             </p>
                             <p className="text-xs text-muted mt-1">
                               โดย {selectedSession.username} —{" "}
-                              {new Date(selectedSession.created_at + "Z").toLocaleString(
-                                "th-TH",
-                              )}
+                              {thaiDateTime(selectedSession.created_at)}
                             </p>
                           </div>
                           <button
@@ -703,6 +701,15 @@ function EmptyState({
       <p className="text-sm text-muted">{description}</p>
     </div>
   );
+}
+
+// A timestamp from the API as Thai date-time. PG `.isoformat()` already carries an
+// offset ("+00:00"); appending "Z" to it gave "Invalid Date" in the session header
+// (prod 2026-12-04). Only a bare timestamp (legacy SQLite) is read as UTC.
+function thaiDateTime(iso: string | null | undefined): string {
+  if (!iso) return "—";
+  const d = new Date(/Z$|[+-]\d{2}:?\d{2}$/.test(iso) ? iso : iso + "Z");
+  return isNaN(d.getTime()) ? "—" : d.toLocaleString("th-TH");
 }
 
 function formatLastActive(iso: string | null): string {
