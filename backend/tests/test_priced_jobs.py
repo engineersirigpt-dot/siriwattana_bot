@@ -654,8 +654,10 @@ class TeamMI:
         self.sql.append(sql)
         if "vw_team_sale" in sql:
             return [{"team_id": 1}] if "'1111111'" in sql else []
-        if "WHERE emp_id = '2690028'" in sql:
+        if "WHERE emp_id = '2690028' AND emp_status = 1" in sql or "WHERE emp_id = '5555555' AND emp_status = 1" in sql:
             return [{"team_id": 3, "team_name": "ทีม 3", "emp_name": "สมหญิง"}]
+        if "DATEADD(day, -180" in sql:       # the AE of an estimate lately?
+            return [{"x": 1}] if "'2690028'" in sql else []
         if "team_id IN (3)" in sql:
             return [{"emp_id": "2690028"}, {"emp_id": "2650131"}, {"emp_id": None}]
         return []
@@ -675,6 +677,10 @@ def test_prices_are_scoped_to_the_aes_team(monkeypatch):
     assert pj.scope_for("2690028", "user") is aes and len(mi.sql) == asked    # cached
     assert pj.scope_for("3333333", "user") == {"all": False, "member": False, "sale_ids": ()}   # IT, production…
     assert pj.scope_for("staff", "user")["member"] is False
+    # listed as working in the team but no estimate of theirs in 180 days: not a member (MI keeps
+    # 14 "working" names for a team of 5, 2026-12-04)
+    assert pj.scope_for("5555555", "user")["member"] is False
+    assert any("emp_status = 1" in q for q in mi.sql)
     monkeypatch.setattr(pj, "PRICED_JOBS_SCOPE", "all")
     assert pj.scope_for("3333333", "user")["all"]                             # the old rule, by switch
     # in the SQL: the team's AEs, or nothing

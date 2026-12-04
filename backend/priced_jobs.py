@@ -416,11 +416,25 @@ def _scope_sql(p: dict, col: str) -> list[str]:
 _SCOPES: dict[str, tuple[float, dict]] = {}
 
 
+ACTIVE_DAYS = int(os.getenv("PRICE_TEAM_ACTIVE_DAYS", "180"))
+
+
+def _active_ae_sql(emp: str) -> str:
+    """Has this employee been the AE of an estimate lately (either system)?"""
+    return (f"SELECT TOP 1 1 AS x FROM {_LIST} l WITH (NOLOCK) WHERE l.sale_id = '{emp}' "
+            f"AND l.created >= DATEADD(day, -{ACTIVE_DAYS}, GETDATE()) "
+            f"UNION ALL SELECT TOP 1 1 AS x FROM {_MI2_RFQ} r WITH (NOLOCK) WHERE r.ae_emp_id = '{emp}' "
+            f"AND r.created_at >= DATEADD(day, -{ACTIVE_DAYS}, GETDATE())")
+
+
 def scope_for(emp_id: str | None, role: str | None) -> dict:
-    """Which estimates' prices this user may see. {"all": True} for admins, team heads
-    (vw_team_sale.manager_emp_id) and PRICE_ALL_TEAMS_USERS; an AE in vw_ae_sale_team gets
-    the employee ids of everyone in their team(s) — leavers included, so the team still
-    sees their estimates; anyone else nothing. Cached ten minutes per employee."""
+    """Which estimates' prices this user may see: their own and their team's (user,
+    2026-12-04: "ของตัวเอง และของคนในทีมตัวเองแค่นั้น"). {"all": True} for admins, team
+    heads (vw_team_sale.manager_emp_id) and PRICE_ALL_TEAMS_USERS. A team member is
+    someone vw_ae_sale_team lists as working (emp_status 1) in the team AND who was the AE
+    of an estimate in the last ACTIVE_DAYS — MI keeps 53 names, 14 of them "working", for a
+    team of 5 (2026-12-04). Their team's estimates include those of people who left (the
+    team's history); anyone else sees none. Cached ten minutes per employee."""
     if PRICED_JOBS_SCOPE == "all" or role == "admin":
         return {"all": True, "why": "admin"}
     emp = str(emp_id or "").strip()
@@ -437,7 +451,10 @@ def scope_for(emp_id: str | None, role: str | None) -> dict:
         if s.run(f"SELECT TOP 1 team_id FROM {_TEAM_HEADS} WITH (NOLOCK) WHERE manager_emp_id = '{emp}'"):
             scope = {"all": True, "why": "head"}
         else:
-            mine = s.run(f"SELECT team_id, team_name, emp_name FROM {_AE_VIEW} WITH (NOLOCK) WHERE emp_id = '{emp}'")
+            mine = s.run(f"SELECT team_id, team_name, emp_name FROM {_AE_VIEW} WITH (NOLOCK) "
+                         f"WHERE emp_id = '{emp}' AND emp_status = 1")
+            if mine and not s.run(_active_ae_sql(emp)):
+                mine = []           # listed as working there, but no estimate of theirs lately
             teams = sorted({int(r["team_id"]) for r in mine if r.get("team_id") is not None})
             if not teams:
                 scope = {"all": False, "member": False, "sale_ids": ()}
