@@ -457,6 +457,45 @@ def test_customer_context():
     assert "| J82602753 | กล่อง | IMAGO A | 5,000 | 2,000 | 2026-11-09 | 2026-11-10 | ส่งแล้วบางส่วน · เลยกำหนด |" in table
 
 
+@pytest.mark.parametrize("q", ["JOB ที่ ถูกเปิดเมื่อวันที่ 2 ธีวานมีกี่ job",
+                               "ใช่ ค้นหาให้ไม่ได้หรอ ? วันที่ 2 ธันวาคม 2026 มีJOB ไหนบ้างที่ถูกสร้าง",
+                               "วันนี้มีงานเปิดใหม่อะไรบ้าง"])
+def test_opened_job_questions_reach_the_planner(q):
+    # prod 2026-12-04: these went to the plain AI, which said it had no access to the job system
+    assert fx.mentions_ops(q) and not fx.looks_like_job_followup(q)
+
+
+def test_opened_jobs():
+    rows_sql, summary, by_day, by_customer = fx.opened_queries(
+        {"kind": "opened", "date_from": dt.date(2026, 12, 2), "keyword": "IMAGO"}, TODAY)
+    assert "m.createDate >= '2026-12-02'" in rows_sql and "m.createDate < '2026-12-03'" in rows_sql   # one day
+    assert "ISNULL(m.docType, '') <> 'est'" in rows_sql and "c.custName LIKE N'%IMAGO%'" in rows_sql   # no estimates
+    assert "GROUP BY CONVERT(varchar(10), m.createDate, 120)" in by_day and "GROUP BY m.custid" in by_customer
+    assert fx.effective_range({"kind": "opened"}, TODAY) == (TODAY, TODAY)
+    assert fx._clean_plan({"kind": "opened"})["kind"] == "opened"
+    p = {"kind": "opened", "date_from": dt.date(2026, 12, 1), "date_to": dt.date(2026, 12, 2), "keyword": None,
+         "show_list": True}
+    data = {"rows": [{"jobid": "J82602903", "job_name": "กล่อง", "custName": "IMAGO", "qty1": 3000, "due1": "2026-12-22",
+                      "createDate": dt.datetime(2026, 12, 2, 9, 15), "cancelled": 0},
+                     {"jobid": "J82602904", "job_name": "ยกเลิก กล่อง", "custName": "IMAGO", "qty1": 500,
+                      "due1": "2026-12-20", "createDate": dt.datetime(2026, 12, 1, 8, 0), "cancelled": 1}],
+            "count": 2, "cancelled": 1, "by_day": [("2026-12-01", 1), ("2026-12-02", 1)], "by_customer": [("IMAGO", 2)]}
+    text = fx.ops_context(p, data, today=TODAY)
+    assert "งานที่เปิดใหม่ในระบบ MI (ตามวันที่สร้างงาน)" in text
+    assert "พบทั้งหมด: 2 งาน (ในจำนวนนี้ยกเลิกแล้ว 1 งาน)" in text and "- 2026-12-01: 1 งาน\n- 2026-12-02: 1 งาน" in text
+    table = fx.ops_table(p, data)
+    assert table.startswith("**รายการทั้งหมด 2**")
+    assert "| J82602903 | กล่อง | IMAGO | 3,000 | 2026-12-22 | 2026-12-02 09:15 |  |" in table
+    assert "| J82602904 | ยกเลิก กล่อง | IMAGO | 500 | 2026-12-20 | 2026-12-01 08:00 | ยกเลิกแล้ว |" in table
+
+
+def test_a_new_priced_job_question_is_not_an_opened_jobs_one(monkeypatch):
+    # "งานใหม่ที่เคาะราคาแล้ว" is an estimate question, whatever the planner says
+    monkeypatch.setattr(fx, "_plan_cached", lambda q, prev, today: (json.dumps({"kind": "opened"}), "{}"))
+    assert fx.plan("งานใหม่ที่เคาะราคาแล้วเดือนนี้")[0] is None
+    assert fx.plan("วันนี้มีงานเปิดใหม่อะไรบ้าง")[0]["kind"] == "opened"
+
+
 def test_qc_and_repair_ranges_end_today():
     # "สัปดาห์นี้ (16–22 พ.ย.)" was shown on the 19th (prod 2026-11-19); due dates still look ahead
     week = {"date_from": dt.date(2026, 11, 16), "date_to": dt.date(2026, 11, 22)}
