@@ -832,8 +832,28 @@ def test_a_lookup_answer_streams_like_the_others(live, monkeypatch):
     assert {"type": "status", "state": "mi_lookup"} in events           # "กำลังดึงข้อมูลจากระบบ MI…"
     deltas = [e["v"] for e in events if e["type"] == "delta"]
     assert len(deltas) > 2 and deltas[-1].startswith("\n\n**รายการทั้งหมด 1**")   # the table comes whole, last
-    assert "".join(deltas) == ("วันนี้มีแผนผลิต 263 แผนงาน ผลิตได้ 17.76% ของแผนค่ะ\n\n"
-                               "**รายการทั้งหมด 1**\n\n| a | b |\n|---|---|\n| 1 | 2 |")
+    shown = "".join(deltas)
+    assert shown.startswith("วันนี้มีแผนผลิต 263 แผนงาน ผลิตได้ 17.76% ของแผนค่ะ\n\n"
+                            "**รายการทั้งหมด 1**\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n---\n**ที่มาของข้อมูล** · ดึงเมื่อ ")
+    # where the data came from, under every data answer (2026-12-04); the tables for admins only
+    assert "- ระบบงาน MI — งานที่ถึงกำหนดส่งลูกค้า ตามวันกำหนดส่ง 2026-11-16 ถึง 2026-11-22" in shown
+    assert "ตาราง/แหล่งข้อมูล (เห็นเฉพาะ admin)" in shown and live.saved[-1]["answer"] == shown
+
+
+def test_source_notes():
+    job = fx.source_note("job", "26120037", {"found": True, "master": dict(MASTER, jobid="J82602903"),
+                                             "from_est": {"est": "26120037", "jobs": ["J82602903"]}})
+    assert "- ระบบงาน MI — งาน J82602903 (เปิดจากเลขประเมินราคา 26120037)" in job
+    assert "[JOB SUMMARY J82602903](http://192.168.5.32:8081/planning/totalqty/summary_jobstatus.php?jobid=J82602903)" in job
+    assert "[ใบสั่งงาน WI J82602903](http://192.168.5.40/planning/mi/mi_wi.php?jobid=J82602903)" in job
+    assert "เห็นเฉพาะ admin" not in job                          # tables for admins only
+    assert "mi.dbo.mi" in fx.source_note("job", "J1", {"found": False}, admin=True)
+    opened = fx.source_note("ops", {"kind": "opened", "date_from": dt.date(2026, 12, 2)}, {}, today=TODAY)
+    assert "งานตามวันที่สร้างงาน 2026-12-02" in opened and "ไม่รวมเลขประเมินราคา" in opened
+    prod = fx.source_note("ops", {"kind": "production"}, {"days": [{"date": "2026-12-03"}], "shift": "night"})
+    assert "Production Dashboard — วันที่ 2026-12-03 · กะกลางคืน" in prod and "dashboard/index.php" in prod
+    import llm
+    assert "ไม่ต้องเขียนส่วน 'ที่มาของข้อมูล'" in llm.SYSTEM_PROMPT_FACTORY
 
 
 def test_not_a_lookup_goes_the_normal_way(live, monkeypatch):

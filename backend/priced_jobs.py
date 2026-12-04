@@ -933,6 +933,48 @@ def describe_filters(p: dict) -> str:
     return " · ".join(parts)
 
 
+ESTIMATE_APP = os.getenv("ESTIMATE_APP_URL", "http://192.168.200.12/estimate/packaging")
+
+
+def source_note(p: dict, data: dict, admin: bool = False) -> str:
+    """Where a price answer's data came from, written under it by code (2026-12-04)."""
+    lines = [f"**ที่มาของข้อมูล** · ดึงเมื่อ {_bangkok_now():%d/%m/%Y %H:%M}"]
+    names = {"approve": "อนุมัติแล้ว", "pending": "รออนุมัติ", "reject": "ไม่อนุมัติ", "draft": "ร่าง"}
+    status = names.get(p.get("status"), "ทุกสถานะ (ไม่รวมร่าง)")
+    when = ("ตามวันที่อนุมัติ" if p.get("status") == "approve" else "ตามวันที่สร้าง/แก้ไข")
+    rng = (f" {when} {p.get('date_from') or 'เริ่มต้น'} ถึง {p.get('date_to') or 'วันนี้'}"
+           if p.get("date_from") or p.get("date_to") else " · ทุกช่วงเวลา")
+    kw = f" · คำค้น \"{p['keyword']}\"" if p.get("keyword") else ""
+    if data.get("denied"):
+        lines.append("- ระบบประเมินราคา — ใบนี้เป็นของทีมขายอื่น จึงไม่แสดงข้อมูล")
+        return "\n".join(lines)
+    if data.get("quotations"):
+        lines += [f"- ระบบใบเสนอราคา — AI Estimate Packaging เมนู Quotations · {status}{rng}{kw} "
+                  "· นับใบละครั้ง (ฉบับแก้ไขล่าสุด)",
+                  f"- เปิดเทียบได้ที่: [AI Estimate Packaging]({ESTIMATE_APP}) → เมนู Quotations",
+                  "- ยังไม่รวมใบเสนอราคาที่ออกในระบบ Commercial"]
+        tables = "MI2_ESTIMATE.dbo.tb_quotation (AE จาก MI2_ESTIMATE.dbo.tb_rfq / ESTIMATE.dbo.tb_rfq_list)"
+    elif "prices" in data:
+        doc = data.get("doc_id") or p.get("doc_id") or p.get("quotation_id") or "-"
+        lines += [f"- ระบบประเมินราคา — ใบ {doc}: สถานะ ประวัติการอนุมัติ และราคาขายตามจำนวน",
+                  f"- เปิดเทียบได้ที่: [AI Estimate Packaging]({ESTIMATE_APP}) (ใบที่ทำในระบบเดิมดูในระบบประเมินราคาเดิม)"]
+        tables = ("ESTIMATE.dbo.tb_rfq_list, tb_rfq_price1, tb_rfq_status_log, MI2_ESTIMATE.dbo.tb_rfq, "
+                  "MI2_ESTIMATE.dbo.tb_quotation")
+    else:
+        lines += [f"- ระบบประเมินราคา — AI Estimate Packaging (เมนู Home) และระบบประเมินราคาเดิม · {status}{rng}{kw} "
+                  "· ไม่รวมใบทดสอบ",
+                  f"- เปิดเทียบได้ที่: [AI Estimate Packaging]({ESTIMATE_APP}) → เมนู Home (แสดงเฉพาะใบในระบบใหม่)"]
+        tables = "ESTIMATE.dbo.tb_rfq_list, tb_rfq_price1, MI2_ESTIMATE.dbo.tb_rfq"
+    scope = p.get("scope") or {}
+    if p.get("mine_emp"):
+        lines.append("- เฉพาะใบที่ผู้ถามเป็น AE เอง")
+    elif scope and not scope.get("all"):
+        lines.append(f"- แสดงเฉพาะใบของทีม {', '.join(scope.get('teams') or ['-'])} ตามสิทธิ์ของผู้ถาม")
+    if admin:
+        lines.append(f"- ตาราง/แหล่งข้อมูล (เห็นเฉพาะ admin): {tables}")
+    return "\n".join(lines)
+
+
 def to_context(p: dict, data: dict) -> str:
     if data.get("quotations"):
         return quote_context(p, data)

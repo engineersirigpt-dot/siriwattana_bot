@@ -861,6 +861,79 @@ def _when(v, with_time=True) -> str:
     return str(v)[:16]
 
 
+# Where an answer's data came from, written under it by code (user, 2026-12-04: "อยากให้
+# มัน output ที่มาของข้อมูลในระบบด้วย") — the screen to check it against, the rules of
+# the count, when it was read; the tables too for admins (to check in DBeaver).
+JOB_SUMMARY_URL = os.getenv("MI_JOB_SUMMARY_URL",
+                            "http://192.168.5.32:8081/planning/totalqty/summary_jobstatus.php?jobid={job}")
+WI_PAGE_URL = os.getenv("MI_WI_PAGE_URL", "http://192.168.5.40/planning/mi/mi_wi.php?jobid={job}")
+DASHBOARD_PAGE = os.getenv("FACTORY_DASHBOARD_PAGE", "http://192.168.5.32:8081/planning/totalqty/dashboard/index.php")
+
+
+def _span_text(a, b) -> str:
+    return _day(a) if a == b else f"{_day(a)} ถึง {_day(b)}"
+
+
+def source_note(kind: str, target, data: dict, admin: bool = False, today: dt.date | None = None) -> str:
+    """kind 'job' (target = the number asked) or 'ops' (target = the plan)."""
+    data = data or {}
+    lines = [f"**ที่มาของข้อมูล** · ดึงเมื่อ {_bangkok_now():%d/%m/%Y %H:%M}"]
+    tables = ""
+    if kind == "job":
+        m = data.get("master") or {}
+        job = str(m.get("jobid") or target or "")
+        if not data.get("found"):
+            lines.append(f"- ระบบงาน MI — ไม่พบเลข {target}")
+        elif is_estimate(m):
+            lines.append(f"- ระบบงาน MI — เลข {job} เป็นเลขประเมินราคา ยังไม่ได้เปิดเป็นงาน")
+        else:
+            est = data.get("from_est") or {}
+            lines += [f"- ระบบงาน MI — งาน {job}" + (f" (เปิดจากเลขประเมินราคา {est['est']})" if est else "")
+                      + ": ข้อมูลงาน แผนเครื่อง ใบลงเวลาผลิต ใบส่งของ พาเลทสินค้าสำเร็จรูป และผล QC",
+                      "- ยอดส่งแล้ว = ค่าที่มากกว่าระหว่างใบส่งของ (ไม่นับใบที่ยกเลิก) กับพาเลทที่เบิกออกจากคลัง",
+                      f"- เปิดเทียบได้ที่: [JOB SUMMARY {job}]({JOB_SUMMARY_URL.format(job=job)}) · "
+                      f"[ใบสั่งงาน WI {job}]({WI_PAGE_URL.format(job=job)})"]
+        tables = ("mi.dbo.mi, mi_close_job, machine_planning, timesheet_header / timesheet_item, mi_delivery, "
+                  "mi_delivery_docket(_detail), FG_Product_Pallet, QC_MASTER.dbo.tb_qc_head / tb_qc_detail")
+    else:
+        p = target or {}
+        k = p.get("kind")
+        d_from, d_to = effective_range(p, today or _bangkok_today())
+        rng = _span_text(d_from, d_to)
+        kw = f" · คำค้น \"{p['keyword']}\"" if p.get("keyword") else ""
+        if k in ("due", "overdue"):
+            lines += [f"- ระบบงาน MI — {'งานที่เลยกำหนดส่งแล้วแต่ยังส่งไม่ครบ' if k == 'overdue' else 'งานที่ถึงกำหนดส่งลูกค้า'} "
+                      f"ตามวันกำหนดส่ง {rng}{kw}",
+                      "- นับเฉพาะงานที่ยังไม่ปิดงาน · ไม่รวมงานยกเลิก เลขประเมินราคา (26xxxxxx) และงานที่เปิดเกิน 240 วัน "
+                      "· ยอดส่งแล้ว = ค่าที่มากกว่าระหว่างใบส่งของกับพาเลทที่เบิกออกจากคลัง"]
+            tables = "mi.dbo.mi (due1), mi_close_job, mi_delivery_docket(_detail), FG_Product_Pallet"
+        elif k == "customer":
+            lines += [f"- ระบบงาน MI — งานที่ยังไม่ปิดของลูกค้า/แบรนด์ \"{p.get('keyword')}\" ที่เปิดใน 240 วันล่าสุด",
+                      "- ขั้นของแต่ละงานดูจากใบลงเวลาผลิต ใบส่งของ และพาเลทที่เบิกออกจากคลัง · ไม่รวมงานยกเลิกและเลขประเมินราคา"]
+            tables = ("mi.dbo.mi, customer, mi_close_job, timesheet_header / timesheet_item, machine_planning, "
+                      "mi_delivery_docket(_detail), FG_Product_Pallet")
+        elif k == "opened":
+            lines += [f"- ระบบงาน MI — งานตามวันที่สร้างงาน {rng}{kw}",
+                      "- ไม่รวมเลขประเมินราคา (26xxxxxx) และงานที่ถูกลบ · งานที่ยกเลิกแล้วนับรวมและแยกบอก"]
+            tables = "mi.dbo.mi (createDate, docType <> 'est', deleteJob = 0), customer"
+        elif k == "repairs":
+            lines.append(f"- ระบบแจ้งซ่อมเครื่องจักร — ใบแจ้งซ่อมตามวันที่แจ้ง {rng}{kw}")
+            tables = "MAINTENANCE_MACHINE.dbo.ma_request, v_machine"
+        elif k == "qc":
+            lines.append(f"- ระบบ QC — ผลตรวจตามวันที่ตรวจ {rng}{kw}")
+            tables = "QC_MASTER.dbo.tb_qc_head, tb_qc_detail, tb_qc_problem"
+        elif k == "production":
+            days = data.get("days") or []
+            span = (days[0]["date"] if len(days) == 1 else f"{days[0]['date']} ถึง {days[-1]['date']}") if days else rng
+            shift = {"day": "กะกลางวัน", "night": "กะกลางคืน"}.get(data.get("shift") or "", "ทุกกะ")
+            lines += [f"- Production Dashboard — วันที่ {span} · {shift} · วันทำงานนับ 08:00 ถึง 08:00 ของวันถัดไป{kw}",
+                      f"- เปิดเทียบได้ที่: [Production Dashboard]({DASHBOARD_PAGE}) (เลือกวันที่และกะให้ตรงกัน)"]
+            tables = f"API {DASHBOARD_URL}"
+    if admin and tables:
+        lines.append(f"- ตาราง/แหล่งข้อมูล (เห็นเฉพาะ admin): {tables}")
+    return "\n".join(lines)
+
+
 def _head() -> str:
     return f"ข้อมูลจากระบบงาน MI ของโรงงาน (ดึงเมื่อ {_bangkok_now():%Y-%m-%d %H:%M})"
 

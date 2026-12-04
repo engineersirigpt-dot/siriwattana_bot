@@ -805,6 +805,21 @@ def test_a_quotation_question_goes_to_quotations_in_the_chat(live, monkeypatch):
     assert live.queries[-1]["doc_kind"] == "estimate"
 
 
+def test_price_answers_name_their_source(live):
+    events = stream("สัปดาห์นี้มีงานใหม่ที่เคาะราคาแล้วกี่งาน อะไรบ้าง")
+    shown = "".join(e.get("v", "") for e in events if e["type"] == "delta")
+    assert "\n\n---\n**ที่มาของข้อมูล** · ดึงเมื่อ " in shown
+    assert "- ระบบประเมินราคา — AI Estimate Packaging (เมนู Home) และระบบประเมินราคาเดิม · อนุมัติแล้ว" in shown
+    assert "[AI Estimate Packaging](http://192.168.200.12/estimate/packaging)" in shown
+    quotes = pj.source_note({"status": "approve"}, {"quotations": True})
+    assert "เมนู Quotations" in quotes and "ยังไม่รวมใบเสนอราคาที่ออกในระบบ Commercial" in quotes
+    assert "เห็นเฉพาะ admin" not in quotes
+    denied = pj.source_note({"doc_id": "E26110464"}, {"denied": True, "prices": []}, admin=True)
+    assert "ใบนี้เป็นของทีมขายอื่น" in denied and "tb_rfq" not in denied
+    team = pj.source_note({"status": "approve", "scope": {"all": False, "teams": ["ทีม 3"]}}, {})
+    assert "แสดงเฉพาะใบของทีม ทีม 3 ตามสิทธิ์ของผู้ถาม" in team
+
+
 def test_non_stream_chat_too(live):
     from tests.test_v4_glue import post
 
