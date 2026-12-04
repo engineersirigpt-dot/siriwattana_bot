@@ -499,8 +499,8 @@ def build_breakdowns(p: dict) -> list[str]:
         f"SELECT ISNULL(p.currency_no, 'THB') AS currency, COUNT(*) AS n, "
         f"SUM({_AMOUNT_THB}) AS total, SUM({_AMOUNT_FX}) AS total_fx {base} "
         f"GROUP BY ISNULL(p.currency_no, 'THB') ORDER BY COUNT(*) DESC",
-        # top 10 here: MI2's own totals per customer are added before the top 5 is picked
-        f"SELECT TOP 10 l.customer_id, MAX(c.custName) AS customer, COUNT(*) AS n, SUM({_AMOUNT_THB}) AS total {base} "
+        # every customer (2026-12-04: "ทำไมต้องเอามากที่สุดตลอด"); MI2's own totals are added to them
+        f"SELECT l.customer_id, MAX(c.custName) AS customer, COUNT(*) AS n, SUM({_AMOUNT_THB}) AS total {base} "
         f"GROUP BY l.customer_id ORDER BY SUM({_AMOUNT_THB}) DESC",
         # "อันไหนแพงสุด" over the whole range — the model only sees the newest MAX_ROWS rows
         f"SELECT TOP 5 {_ROW_COLS} {base} ORDER BY {_AMOUNT_THB} DESC",
@@ -635,6 +635,7 @@ def _merge(p: dict, legacy: list[list[dict]] | None, mi2: list[list[dict]]) -> d
         "by_type": sorted(by_type.values(), key=lambda b: -b["n"]),
         "by_currency": sorted(by_currency.values(), key=lambda b: -b["n"]),
         "top_customers": sorted(customers.values(), key=lambda b: -(b["total"] or 0))[:5],
+        "by_customer": sorted(customers.values(), key=lambda b: (-b["n"], -(b["total"] or 0))),
         "priciest": sorted(list(l_dear) + list(m_dear), key=_thb, reverse=True)[:5],
         "legacy_missing": legacy is None,
     }
@@ -701,14 +702,15 @@ def quote_queries(p: dict) -> tuple[str, str]:
     rows = f"SELECT TOP {factory.FULL_MAX} x.* {base} ORDER BY {date_col} DESC"
     totals = (f"SELECT ISNULL(x.currency, 'THB') AS currency, COUNT(*) AS n, SUM(x.grand_total) AS total {base} "
               f"GROUP BY ISNULL(x.currency, 'THB') ORDER BY COUNT(*) DESC")
-    return rows, totals
+    by_customer = (f"SELECT x.custName, ISNULL(x.currency, 'THB') AS currency, COUNT(*) AS n, SUM(x.grand_total) AS total "
+                   f"{base} GROUP BY x.custName, ISNULL(x.currency, 'THB') ORDER BY COUNT(*) DESC, x.custName")
+    return rows, totals, by_customer
 
 
 def search_quotations(p: dict) -> dict:
-    rows_sql, totals_sql = quote_queries(p)
-    rows, totals = _run([rows_sql, totals_sql])
+    rows, totals, by_customer = _run(list(quote_queries(p)))
     return {"rows": rows, "count": sum(int(t.get("n") or 0) for t in totals), "by_currency": totals,
-            "quotations": True}
+            "by_customer": by_customer, "quotations": True}
 
 
 def quote_table(p: dict, rows: list[dict], count: int) -> str:
@@ -757,6 +759,9 @@ def quote_context(p: dict, data: dict) -> str:
                          "ห้ามเขียนตาราง)")
         elif p.get("show_list", True):
             lines.append("(ระบบจะแนบตารางรายการต่อท้ายคำตอบให้เอง — ห้ามเขียนตารางหรือไล่รายการทีละใบเอง ให้เขียนแค่สรุป)")
+        if len(data.get("by_customer") or []) > 1:
+            lines.append("(ระบบแนบตารางแยกตามลูกค้าครบทุกรายให้เอง — ไม่ต้องไล่รายชื่อลูกค้า และห้ามเลือกเฉพาะรายที่"
+                         "ยอดสูงสุด เว้นแต่ผู้ใช้ถาม)")
         rows = data["rows"][:MAX_ROWS]
         lines.append(f"ข้อมูลประกอบ: {len(rows)} ใบล่าสุด (ข้อมูลภายใน ห้ามบอกผู้ใช้ว่าดึงได้แค่จำนวนนี้)")
         lines += [f"[{r.get('quotation_id')}] ฉบับที่ {r.get('revision') or 0} · "
@@ -839,7 +844,23 @@ def _cell(v, width: int = 60) -> str:
     return re.sub(r"\s+", " ", str(v if v not in (None, "") else "-")).replace("|", "/").strip()[:width]
 
 
-def list_table(p: dict, rows: list[dict], count: int, title: str | None = None) -> str:
+def customer_table(by_customer: list[dict] | None, quotations: bool = False) -> str:
+    """Every customer of a list answer (2026-12-04: "แยกมาเลย ทำไมต้องเอามากที่สุด") — first, above the list."""
+    bc = by_customer or []
+    if len(bc) < 2:
+        return ""
+    if quotations:
+        body = [f"| {_cell(b.get('custName'), 60)} | {int(b.get('n') or 0):,} | "
+                f"{_money(b.get('total'))} {b.get('currency') or 'THB'} |" for b in bc]
+        return (f"**แยกตามลูกค้า ({len({b.get('custName') for b in bc}):,} ราย)**\n\n"
+                "| ลูกค้า | จำนวนใบ | ยอดรวม |\n|---|---:|---:|\n" + "\n".join(body) + "\n\n")
+    body = [f"| {_cell(b.get('customer'), 60)} | {int(b.get('n') or 0):,} | {_money(b.get('total'))} |" for b in bc]
+    return (f"**แยกตามลูกค้า ({len(bc):,} ราย)**\n\n| ลูกค้า | จำนวนใบ | มูลค่ารวม (บาท ก่อน VAT) |\n"
+            "|---|---:|---:|\n" + "\n".join(body) + "\n\n")
+
+
+def list_table(p: dict, rows: list[dict], count: int, title: str | None = None,
+               by_customer: list[dict] | None = None) -> str:
     """A Markdown table of a list answer, built here rather than by the model:
     on prod the model wrote one without its |---| line and it showed as a
     paragraph of bars (2026-11-18). Every row fetched (owner, 2026-12-03: an
@@ -848,7 +869,7 @@ def list_table(p: dict, rows: list[dict], count: int, title: str | None = None) 
     if not rows:
         return ""
     if p.get("doc_kind") == "quotation" and rows[0].get("quotation_id"):
-        return quote_table(p, rows, count)
+        return customer_table(by_customer, quotations=True) + quote_table(p, rows, count)
     shown = rows[:p["limit"]] if p.get("limit") else rows
     approve = p.get("status") == "approve"
     head = (f"| เลขที่ | ชื่องาน | ลูกค้า | AE | จำนวน | ราคา (ก่อน VAT) | {'อนุมัติเมื่อ' if approve else 'วันที่'} |\n"
@@ -870,7 +891,8 @@ def list_table(p: dict, rows: list[dict], count: int, title: str | None = None) 
         title = f"รายการล่าสุด {len(shown):,} จากทั้งหมด {count:,} งาน"
     elif title is None:
         title = f"รายการทั้งหมด {count:,} งาน"
-    return (f"**{title}**\n\n" if title else "") + head + "\n" + "\n".join(body)
+    return (customer_table(by_customer) + (f"**{title}**\n\n" if title else "") + head + "\n"
+            + "\n".join(body))
 
 
 def _fx(r: dict) -> tuple[float, str, float] | None:
@@ -1067,12 +1089,14 @@ def to_context(p: dict, data: dict) -> str:
                 + (f" ≈ {_money(b.get('total_fx'))} {b.get('currency')}"
                    if (b.get("currency") or "THB") != "THB" and b.get("total_fx") else "") + ")"
                 for b in data["by_currency"]))
-        if data.get("top_customers"):
-            lines.append("ลูกค้าที่มูลค่ารวมสูงสุด: " + " · ".join(
-                f"{i}) {(b.get('customer') or '-').strip()}"
+        if data.get("by_customer"):
+            bc = data["by_customer"]
+            lines.append(f"ลูกค้า: {len(bc)} ราย — ระบบแนบตารางแยกตามลูกค้าครบทุกรายต่อท้ายให้เอง: ในคำตอบไม่ต้องไล่รายชื่อ"
+                         "ลูกค้า และห้ามเลือกเฉพาะรายที่มูลค่าสูงสุด เว้นแต่ผู้ใช้ถามเรื่องลูกค้า")
+            lines.append("ข้อมูลลูกค้า (ไว้ตอบเมื่อผู้ใช้ถาม เรียงตามจำนวนใบ): " + " · ".join(
+                f"{(b.get('customer') or '-').strip()}"
                 + (" (รวมลูกค้าที่ยังไม่ลงทะเบียนหลายราย)" if b.get("customer_id") == "C9999998" else "")
-                + f" {b.get('n') or 0} งาน {_money(b.get('total'))} บาท"
-                for i, b in enumerate(data["top_customers"], 1)))
+                + f" {b.get('n') or 0} ใบ {_money(b.get('total'))} บาท" for b in bc[:MAX_ROWS]))
         days = ((p["date_to"] - p["date_from"]).days + 1) if isinstance(p.get("date_from"), dt.date) \
             and isinstance(p.get("date_to"), dt.date) else 0
         if days > 1:

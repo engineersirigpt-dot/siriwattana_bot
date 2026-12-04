@@ -487,6 +487,13 @@ def test_opened_jobs():
     assert table.startswith("**รายการทั้งหมด 2**")
     assert "| J82602903 | กล่อง | IMAGO | 3,000 | 2026-12-22 | 2026-12-02 09:15 |  |" in table
     assert "| J82602904 | ยกเลิก กล่อง | IMAGO | 500 | 2026-12-20 | 2026-12-01 08:00 | ยกเลิกแล้ว |" in table
+    # every customer, in a table of its own (2026-12-04: "ทำไมต้องเอามากที่สุดตลอดเลย")
+    two = fx.ops_table(p, dict(data, by_customer=[("สยามยีเอส", 4), ("ฟงชัน", 2)]))
+    assert two.startswith("**แยกตามลูกค้า (2 ราย)**\n\n| ลูกค้า | จำนวนงาน |\n|---|---:|\n| สยามยีเอส | 4 |\n| ฟงชัน | 2 |")
+    assert "**รายการทั้งหมด 2**" in two
+    assert "ห้ามเลือกเฉพาะรายที่มากที่สุด" in fx.ops_context(p, dict(data, by_customer=[("สยามยีเอส", 4), ("ฟงชัน", 2)]),
+                                                         today=TODAY)
+    assert "TOP 10" not in by_customer
 
 
 def test_a_new_priced_job_question_is_not_an_opened_jobs_one(monkeypatch):

@@ -618,8 +618,8 @@ def opened_queries(p: dict, today: dt.date) -> tuple[str, str, str, str]:
     summary = f"SELECT COUNT(*) AS n, SUM({_CANCELLED}) AS cancelled {base}"
     by_day = (f"SELECT CONVERT(varchar(10), m.createDate, 120) AS d, COUNT(*) AS n {base} "
               "GROUP BY CONVERT(varchar(10), m.createDate, 120) ORDER BY CONVERT(varchar(10), m.createDate, 120)")
-    by_customer = (f"SELECT TOP 10 MAX(c.custName) AS custName, COUNT(*) AS n {base} "
-                   "GROUP BY m.custid ORDER BY COUNT(*) DESC")
+    by_customer = (f"SELECT MAX(c.custName) AS custName, COUNT(*) AS n {base} "   # every customer
+                   "GROUP BY m.custid ORDER BY COUNT(*) DESC, MAX(c.custName)")
     return rows, summary, by_day, by_customer
 
 
@@ -1075,7 +1075,12 @@ def ops_table(p: dict, data: dict) -> str:
     if kind not in {"due", "overdue", "repairs", "customer", "opened"} or not rows or p.get("show_list") is False:
         return ""
     shown = rows[:p["limit"]] if p.get("limit") else rows
+    prefix = ""
     if kind == "opened":
+        bc = (data or {}).get("by_customer") or []
+        if len(bc) > 1:   # every customer, not the top few (2026-12-04)
+            prefix = (f"**แยกตามลูกค้า ({len(bc):,} ราย)**\n\n| ลูกค้า | จำนวนงาน |\n|---|---:|\n"
+                      + "\n".join(f"| {_cell(c)} | {n:,} |" for c, n in bc) + "\n\n")
         total = (data or {}).get("count") or len(rows)
         head = ("| เลขงาน | ชื่องาน | ลูกค้า | จำนวนสั่ง | กำหนดส่ง | เปิดเมื่อ | หมายเหตุ |\n"
                 "|---|---|---|---:|---|---|---|")
@@ -1107,7 +1112,7 @@ def ops_table(p: dict, data: dict) -> str:
         title = f"**รายการ {len(shown):,} จากทั้งหมด {total:,}**\n\n"
     else:
         title = f"**รายการทั้งหมด {total:,}**\n\n"
-    return title + head + "\n" + "\n".join(body)
+    return prefix + title + head + "\n" + "\n".join(body)
 
 
 def _span(a: dt.date, b: dt.date) -> str:
@@ -1306,7 +1311,10 @@ def ops_context(p: dict, data: dict, today: dt.date | None = None) -> str:
             lines.append("แยกตามวันที่เปิด (เขียนเป็นข้อย่อย ข้อละบรรทัด):")
             lines += [f"- {d}: {n} งาน" for d, n in data["by_day"]]
         if data.get("by_customer"):
-            lines.append("ลูกค้าที่เปิดงานมากที่สุด: " + ", ".join(f"{c} {n} งาน" for c, n in data["by_customer"][:5]))
+            bc = data["by_customer"]
+            lines.append(f"ลูกค้า: {len(bc)} ราย (ระบบแนบตารางแยกตามลูกค้าครบทุกรายต่อท้ายให้เอง — ในคำตอบบอกจำนวนงาน"
+                         "และจำนวนลูกค้า ไม่ต้องไล่รายชื่อลูกค้า และห้ามเลือกเฉพาะรายที่มากที่สุด เว้นแต่ผู้ใช้ถาม)")
+            lines += [f"- {c}: {n} งาน" for c, n in bc[:MAX_ROWS]]
         if data["count"] > len(rows):
             lines.append(f"(ข้อมูลประกอบด้านล่าง: {len(rows)} งานแรก — เป็นข้อมูลภายใน ห้ามบอกผู้ใช้ว่าระบบแสดงหรือ"
                          "ดึงได้แค่กี่งาน ตารางที่ระบบแนบมีครบ)")
