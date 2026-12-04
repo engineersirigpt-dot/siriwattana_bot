@@ -32,6 +32,12 @@ with factory.session() as s:
             f"SELECT COUNT(DISTINCT v.emp_id) AS n {base} AND EXISTS (SELECT 1 FROM {pj._LIST} l WITH (NOLOCK) "
             "WHERE l.sale_id COLLATE DATABASE_DEFAULT = v.emp_id COLLATE DATABASE_DEFAULT AND l.status_id = 3 "
             "AND l.estimate_date >= '2026-01-01')")[0]["n"])
+        active = s.run(f"""SELECT COUNT(DISTINCT v.emp_id) AS n {base} AND v.emp_status = 1 AND (
+                EXISTS (SELECT 1 FROM {pj._LIST} l WITH (NOLOCK) WHERE l.sale_id COLLATE DATABASE_DEFAULT
+                        = v.emp_id COLLATE DATABASE_DEFAULT AND l.created >= DATEADD(day, -{pj.ACTIVE_DAYS}, GETDATE()))
+             OR EXISTS (SELECT 1 FROM {pj._MI2_RFQ} r WITH (NOLOCK) WHERE r.ae_emp_id COLLATE DATABASE_DEFAULT
+                        = v.emp_id COLLATE DATABASE_DEFAULT AND r.created_at >= DATEADD(day, -{pj.ACTIVE_DAYS}, GETDATE())))""")
+        print(f"  can see the team's prices (working + AE of an estimate in {pj.ACTIVE_DAYS} days):", active[0]["n"])
         print("  heads of this team (vw_team_sale):", s.run(
             f"SELECT COUNT(*) AS n FROM {pj._TEAM_HEADS} WITH (NOLOCK) WHERE team_id = {int(team)}")[0]["n"])
     print("\n== whole view: rows", s.run(f"SELECT COUNT(*) AS n FROM {V} WITH (NOLOCK)")[0]["n"],
