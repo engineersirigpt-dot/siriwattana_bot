@@ -200,6 +200,8 @@ def doc_kind(question: str, previous: str = "") -> str:
 # "ของฉัน / ของผม": the user's own estimates; "ทีมเรา" is the team (their scope anyway)
 _MINE_RE = re.compile(r"ของ(?:ฉัน|ผม|หนู|ดิฉัน|ตัวเอง|กู)|ส่วนตัว|ที่(?:ฉัน|ผม|หนู|ดิฉัน)(?:ทำ|ขาย|ดูแล|เสนอ)")
 _SALES_RE = re.compile(r"ยอดขาย|ขายได้", re.IGNORECASE)
+# "ทีมเรา / ทีมฉัน / ของทีม": the asker's own team
+_OUR_TEAM_RE = re.compile(r"ทีม\s*(?:เรา|ฉัน|ผม|หนู|ดิฉัน|ตัวเอง|ของเรา|ของฉัน|ของผม)|ของทีม(?:\s*$|\s*(?:ที่|เดือน|ปี|วัน|สัปดาห์))")
 _ASKS_DATA_RE = re.compile(r"กี่|เท่าไหร่|เท่าไร|อะไรบ้าง|รายการ|ขอดู|แสดง|ล่าสุด|ทั้งหมด|ตาราง|excel|ยอด|มูลค่า|"
                            r"มี(?:ไหม|มั้ย|บ้าง)|\blist\b", re.IGNORECASE)
 _NOT_DATA_RE = re.compile(r"วิธี|ยังไง|อย่างไร|ทำไง|คืออะไร|หมายถึง|หมายความ|ขั้นตอน|ตัวอย่าง|สูตร|แบบฟอร์ม|template|"
@@ -275,6 +277,7 @@ def plan(question: str, previous: str = "") -> tuple[dict | None, dict]:
                 and not any(rx.search(question or "") for _, rx in _STATUS_WORDS[:3])):
             p["status"] = "approve"          # "ใบเสนอราคา" / "RFQ" mean approved ones to the AEs
         p["mine"] = bool(_MINE_RE.search(question or ""))
+        p["our_team"] = bool(_OUR_TEAM_RE.search(question or ""))
         p["doc_kind"] = doc_kind(question, previous)
         p["asks_sales"] = bool(_SALES_RE.search(question or ""))
         # a check on the last answer ("…เลยหรอ") gets no table; anything else does
@@ -448,8 +451,15 @@ def scope_for(emp_id: str | None, role: str | None) -> dict:
     if hit and _t.time() - hit[0] < 600:
         return hit[1]
     with factory.session() as s:
-        if s.run(f"SELECT TOP 1 team_id FROM {_TEAM_HEADS} WITH (NOLOCK) WHERE manager_emp_id = '{emp}'"):
-            scope = {"all": True, "why": "head"}
+        heads = s.run(f"SELECT team_id, team_name FROM {_TEAM_HEADS} WITH (NOLOCK) WHERE manager_emp_id = '{emp}'")
+        if heads:
+            ids = sorted({int(r["team_id"]) for r in heads if r.get("team_id") is not None})
+            members = s.run(f"SELECT DISTINCT emp_id FROM {_AE_VIEW} WITH (NOLOCK) "
+                            f"WHERE team_id IN ({', '.join(map(str, ids))})") if ids else []
+            scope = {"all": True, "why": "head",   # every team; "ทีมเรา" → the team(s) they head
+                     "head_sale_ids": tuple(sorted({str(r.get("emp_id") or "").strip() for r in members}
+                                                   - {""} | {emp})),
+                     "head_teams": sorted({(r.get("team_name") or "").strip() for r in heads} - {""})}
         else:
             mine = s.run(f"SELECT team_id, team_name, emp_name FROM {_AE_VIEW} WITH (NOLOCK) "
                          f"WHERE emp_id = '{emp}' AND emp_status = 1")
@@ -749,6 +759,10 @@ def quote_table(p: dict, rows: list[dict], count: int) -> str:
     return f"**{title}**\n\n" + head + "\n" + "\n".join(body)
 
 
+_NO_TEAM_LINE = ("(ผู้ใช้ถามถึง 'ทีมเรา' แต่ไม่ได้สังกัดทีมขายใดในระบบ MI — ตัวเลขนี้คือของทุกทีม: บอกผู้ใช้ในประโยคแรก "
+                 "ห้ามเรียกว่า 'ทีมคุณ' และบอกว่าถามแยกทีมได้โดยระบุชื่อทีม เช่น 'ใบเสนอราคาของทีมคุณ…')")
+
+
 def quote_context(p: dict, data: dict) -> str:
     now = _bangkok_now().strftime("%Y-%m-%d %H:%M")
     names = {"approve": "อนุมัติแล้ว", "pending": "รออนุมัติ", "reject": "ไม่อนุมัติ", "draft": "ร่าง"}
@@ -762,6 +776,8 @@ def quote_context(p: dict, data: dict) -> str:
                 if p.get("date_from") or p.get("date_to") else " · ช่วงวันที่: ไม่ระบุ")
              + (f" · คำค้น: {p['keyword']}" if p.get("keyword") else "")]
     scope = p.get("scope") or {}
+    if p.get("no_team"):
+        lines.append(_NO_TEAM_LINE)
     if p.get("mine_emp"):
         lines.append("ขอบเขต: เฉพาะใบที่ผู้ใช้เป็น AE เอง")
     elif scope and not scope.get("all"):
@@ -1005,6 +1021,8 @@ def source_note(p: dict, data: dict, admin: bool = False) -> str:
                   f"- เปิดเทียบได้ที่: [AI Estimate Packaging]({ESTIMATE_APP}) → เมนู Home (แสดงเฉพาะใบในระบบใหม่)"]
         tables = "ESTIMATE.dbo.tb_rfq_list, tb_rfq_price1, MI2_ESTIMATE.dbo.tb_rfq"
     scope = p.get("scope") or {}
+    if p.get("no_team"):
+        lines.append("- ทุกทีม (ผู้ถามไม่ได้สังกัดทีมขายใดในระบบ MI)")
     if p.get("mine_emp"):
         lines.append("- เฉพาะใบที่ผู้ถามเป็น AE เอง")
     elif scope and not scope.get("all"):
@@ -1063,6 +1081,8 @@ def to_context(p: dict, data: dict) -> str:
         return "\n".join(out)
     lines = [head, f"เงื่อนไขที่ค้น: {describe_filters(p)} (ไม่รวมรายการทดสอบ)"]
     scope = p.get("scope") or {}
+    if p.get("no_team"):
+        lines.append(_NO_TEAM_LINE)
     if p.get("mine_emp"):
         lines.append("ขอบเขต: เฉพาะใบที่ผู้ใช้เป็น AE เอง")
     elif scope and not scope.get("all"):

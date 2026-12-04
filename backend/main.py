@@ -2295,7 +2295,7 @@ def _try_priced_jobs_answer(
         return {"answer": text, "source": source, "session_id": sid, "session_title": stitle, "message_id": mid}
 
     emp = None
-    if user.get("role") != "admin" or p.get("mine"):
+    if user.get("role") != "admin" or p.get("mine") or p.get("our_team"):
         from mi_auth import emp_id_for
 
         name = str(user.get("username") or "").strip()
@@ -2315,6 +2315,21 @@ def _try_priced_jobs_answer(
     p["sale_ids"] = None if scope.get("all") else scope.get("sale_ids") or ()
     if p.get("mine") and emp:
         p["mine_emp"] = emp
+    elif p.get("our_team") and scope.get("all"):
+        # "ทีมเรา" from someone who sees every team: their own team if they have one
+        # (prod 2026-12-04: an admin got every team's 142 quotations as "ของทีมคุณ")
+        try:
+            own = scope if scope.get("why") == "head" else priced_jobs.scope_for(emp, "user")
+        except Exception:
+            own = {}
+        if own.get("member"):
+            p["scope"], p["sale_ids"] = own, own["sale_ids"]
+        elif own.get("head_sale_ids"):
+            p["scope"] = {"all": False, "member": True, "teams": own.get("head_teams") or [],
+                          "sale_ids": own["head_sale_ids"]}
+            p["sale_ids"] = own["head_sale_ids"]
+        else:
+            p["no_team"] = True
     import time as _time
 
     t0 = _time.monotonic()

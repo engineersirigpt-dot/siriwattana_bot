@@ -670,7 +670,8 @@ def test_prices_are_scoped_to_the_aes_team(monkeypatch):
     assert pj.scope_for("2690028", "admin")["all"] and mi.sql == []          # admins: every team, no lookup
     monkeypatch.setattr(pj, "PRICE_ALL_TEAMS_USERS", frozenset({"4444444"}))
     assert pj.scope_for("4444444", "user")["all"]                             # listed heads
-    assert pj.scope_for("1111111", "user") == {"all": True, "why": "head"}     # a team's manager
+    head = pj.scope_for("1111111", "user")                                    # a team's manager
+    assert head["all"] and head["why"] == "head" and head["head_sale_ids"] == ("1111111",)
     aes = pj.scope_for("2690028", "user")
     assert aes["member"] and aes["sale_ids"] == ("2650131", "2690028") and aes["teams"] == ["ทีม 3"]
     asked = len(mi.sql)
@@ -845,6 +846,40 @@ def test_every_customer_not_the_top_few():
     p = {"status": "approve", "date_from": dt.date(2026, 11, 1), "date_to": dt.date(2026, 11, 30), "keyword": None}
     text = pj.to_context(p, {"rows": [ROW], "count": 4, "priced": 4, "total": 6000, "by_customer": by})
     assert "ลูกค้า: 2 ราย — ระบบแนบตารางแยกตามลูกค้าครบทุกราย" in text and "ห้ามเลือกเฉพาะรายที่มูลค่าสูงสุด" in text
+
+
+@pytest.mark.parametrize("q, ours", [("ใบเสนอราคาของทีมเราที่อนุมัติแล้ว เดือนพฤศจิกายน", True),
+                                     ("ยอดขายทีมเราเดือนนี้", True), ("ใบเสนอราคาของทีมคุณสุวรรณาเดือนนี้", False)])
+def test_our_team_is_noticed(q, ours):
+    assert bool(pj._OUR_TEAM_RE.search(q)) is ours
+
+
+def _our_team_plan(q, previous=""):
+    return ({"doc_id": None, "quotation_id": None, "status": "approve", "date_from": None, "date_to": None,
+             "keyword": None, "our_team": True}, {})
+
+
+def test_our_team_from_an_admin_outside_the_sales_teams(live, monkeypatch):
+    # prod 2026-12-04: an admin asked "ทีมเรา" and got every team's 142 quotations as "ของทีมคุณ"
+    monkeypatch.setattr(pj, "plan", _our_team_plan)
+    monkeypatch.setattr(pj, "scope_for", lambda emp, role: {"all": True, "why": "admin"} if role == "admin"
+                        else {"all": False, "member": False, "sale_ids": ()})
+    events = stream("ใบเสนอราคาของทีมเราที่อนุมัติแล้ว")
+    assert live.queries[-1].get("no_team") is True and live.queries[-1]["sale_ids"] is None
+    assert "ไม่ได้สังกัดทีมขายใดในระบบ MI — ตัวเลขนี้คือของทุกทีม" in live.contexts[-1][0][0][1]
+    assert "- ทุกทีม (ผู้ถามไม่ได้สังกัดทีมขายใดในระบบ MI)" in "".join(e.get("v", "") for e in events)
+
+
+def test_our_team_from_a_head_is_their_own_team(live, monkeypatch):
+    import mi_auth
+
+    monkeypatch.setattr(pj, "plan", _our_team_plan)
+    monkeypatch.setattr(mi_auth, "emp_id_for", lambda name: "1111111")
+    monkeypatch.setattr(pj, "scope_for", lambda emp, role: {
+        "all": True, "why": "head", "head_sale_ids": ("1111111", "2650131"), "head_teams": ["ทีมคุณสุวรรณา"]})
+    stream("ยอดขายทีมเราเดือนนี้", user={"id": 9, "role": "user", "username": "head"})
+    assert live.queries[-1]["sale_ids"] == ("1111111", "2650131") and not live.queries[-1].get("no_team")
+    assert "ทีมคุณสุวรรณา" in live.contexts[-1][0][0][1]
 
 
 def test_non_stream_chat_too(live):
