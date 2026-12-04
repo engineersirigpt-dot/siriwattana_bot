@@ -2361,6 +2361,8 @@ def _try_priced_jobs_answer(
                                            title="งานล่าสุดที่ตรงเงื่อนไข (นอกช่วงวันที่ที่ถาม)")
         if table:
             answer = f"{answer.rstrip()}\n\n{table}"
+    answer = (f"{answer.rstrip()}\n\n---\n"
+              f"{priced_jobs.source_note(p, data, admin=user.get('role') == 'admin')}")
     usage_row = accumulate_usage(plan_usage, answer_usage, primary_model=(answer_usage or {}).get("model"))
     mid = save_chat_message_pg(
         user_id=user["id"], session_id=sid, question=question, answer=answer,
@@ -2520,6 +2522,9 @@ def _try_factory_answer(
         table = factory.ops_table(target, data)
         if table:
             answer = f"{answer.rstrip()}\n\n{table}"
+    # where the data came from, written by code (2026-12-04)
+    answer = (f"{answer.rstrip()}\n\n---\n"
+              f"{factory.source_note(kind, target, data, admin=user.get('role') == 'admin')}")
     source = "factory_job" if kind == "job" else "factory"
     mid = save_chat_message_pg(user_id=user["id"], session_id=sid, question=question, answer=answer, source=source,
                                knowledge_id=None, mode=mode, usage=accumulate_usage(
