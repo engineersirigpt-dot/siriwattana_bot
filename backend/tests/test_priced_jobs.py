@@ -175,7 +175,7 @@ def test_long_lists_get_breakdowns_in_the_same_session(monkeypatch):
                                 "date_to": dt.date(2026, 11, 18), "keyword": None})
     assert sqls[0].startswith("SELECT DISTINCT l.customer_id ")
     assert "GROUP BY ISNULL(l.est_type, '-')" in sqls[1] and "GROUP BY ISNULL(p.currency_no, 'THB')" in sqls[2]
-    assert sqls[3].startswith("SELECT TOP 10 l.customer_id") and "GROUP BY l.customer_id" in sqls[3]
+    assert sqls[3].startswith("SELECT l.customer_id") and "GROUP BY l.customer_id" in sqls[3]   # every customer
     assert "SUM(CASE WHEN p.price_ex > 0 AND p.exchange_rate > 0 THEN p.price_ex / p.exchange_rate END) AS total_fx"         in sqls[2]
     assert sqls[4].startswith("SELECT TOP 5 l.job_id") and "ORDER BY CASE WHEN p.price_ex > 0" in sqls[4]
     assert all("l.estimate_date >= '2026-11-01'" in q for q in sqls)
@@ -343,8 +343,9 @@ def test_list_context_has_count_total_and_prices():
                              "by_currency": [{"currency": "THB", "n": 4, "total": 52927.45},
                                              {"currency": "USD", "n": 1, "total": 580637.94,
                                               "total_fx": 18628.10}],
-                             "top_customers": [{"customer": "ลูกค้าใหม่", "customer_id": "C9999998", "n": 2,
-                                                "total": 25832.50}]})
+                             "by_customer": [{"customer": "ลูกค้าใหม่", "customer_id": "C9999998", "n": 2,
+                                              "total": 25832.50},
+                                             {"customer": "IMAGO", "customer_id": "C1", "n": 1, "total": 100}]})
     # a long list is summarised: by type, by currency, the biggest customers — and it is not revenue
     assert "แยกตามประเภทงาน: packaging 4 งาน (มูลค่า 52,927.45 บาท) · book 1 งาน" in text
     # export jobs: baht, with the customer's currency beside it (checked on 30 jobs, 2026-11-18)
@@ -352,7 +353,8 @@ def test_list_context_has_count_total_and_prices():
             "USD 1 งาน (580,637.94 บาท ≈ 18,628.10 USD)") in text
     assert "1 งานที่เสนอราคาลูกค้าเป็นเงินต่างประเทศ" in text and "รวมอยู่ในมูลค่าบาทข้างบนด้วย" in text
     assert "จาก 4 งานที่มีราคา — อีก 1 งานยังไม่มีราคา" in text
-    assert "1) ลูกค้าใหม่ (รวมลูกค้าที่ยังไม่ลงทะเบียนหลายราย) 2 งาน 25,832.50 บาท" in text
+    # every customer (a table in code), not "the biggest 5" (2026-12-04)
+    assert "ลูกค้าใหม่ (รวมลูกค้าที่ยังไม่ลงทะเบียนหลายราย) 2 ใบ 25,832.50 บาท" in text and "ลูกค้า: 2 ราย" in text
     assert "ไม่ใช่ยอดขายจริง" in text
     # the team's definition (confirmed 2026-11-18) travels with every approved-list answer
     assert "'เคาะราคาแล้ว' = ใบประเมินราคาที่หัวหน้าอนุมัติราคาแล้ว (Approved ในระบบประเมินราคา)" in text
@@ -749,7 +751,7 @@ def test_quotations_and_estimates_are_told_apart(q, prev, kind):
 
 
 def test_quotation_queries():
-    rows, totals = pj.quote_queries({"status": "approve", "date_from": dt.date(2026, 11, 1),
+    rows, totals, by_cust = pj.quote_queries({"status": "approve", "date_from": dt.date(2026, 11, 1),
                                      "date_to": dt.date(2026, 11, 30), "keyword": "สุพัตรา เฮงจินดา",
                                      "sale_ids": ("2650131",)})
     assert "FROM MI2_ESTIMATE.dbo.tb_quotation q" in rows and "x.rn = 1" in rows
@@ -759,6 +761,7 @@ def test_quotation_queries():
     assert "(x.ae_name LIKE N'%สุพัตรา%' AND x.ae_name LIKE N'%เฮงจินดา%')" in rows and "x.sale_id IN ('2650131')" in rows
     assert "COALESCE(r.ae_emp_id COLLATE DATABASE_DEFAULT, l.sale_id COLLATE DATABASE_DEFAULT)" in rows
     assert "contact_person" not in rows + totals and "GROUP BY ISNULL(x.currency, 'THB')" in totals
+    assert "GROUP BY x.custName, ISNULL(x.currency, 'THB')" in by_cust          # every customer
 
 
 def test_a_quotation_question_is_answered_from_quotations(monkeypatch):
@@ -766,7 +769,8 @@ def test_a_quotation_question_is_answered_from_quotations(monkeypatch):
                      "job_name": "กล่อง", "custName": "ศิริ", "ae_name": "สมชาย", "grand_total": 12000,
                      "currency": "THB", "approved_at": dt.datetime(2026, 11, 30, 16, 43)}],
            "totals": [{"currency": "THB", "n": 1, "total": 12000}]}
-    monkeypatch.setattr(pj, "_run", lambda sqls: [got["rows"], got["totals"]])
+    monkeypatch.setattr(pj, "_run", lambda sqls: [got["rows"], got["totals"],
+                                                   [{"custName": "ศิริ", "currency": "THB", "n": 1, "total": 12000}]])
     monkeypatch.setattr(pj, "build_search", lambda p: pytest.fail("estimates read for a quotation question"))
     p = {"status": "approve", "doc_kind": "quotation", "date_from": dt.date(2026, 11, 1),
          "date_to": dt.date(2026, 11, 30), "keyword": None}
@@ -818,6 +822,23 @@ def test_price_answers_name_their_source(live):
     assert "ใบนี้เป็นของทีมขายอื่น" in denied and "tb_rfq" not in denied
     team = pj.source_note({"status": "approve", "scope": {"all": False, "teams": ["ทีม 3"]}}, {})
     assert "แสดงเฉพาะใบของทีม ทีม 3 ตามสิทธิ์ของผู้ถาม" in team
+
+
+def test_every_customer_not_the_top_few():
+    # 2026-12-04: "แยกมาเลยไม่ได้หรอ ทำไมต้องเอามากที่สุดตลอดเลย"
+    assert "TOP 10" not in pj.build_breakdowns({"status": "approve"})[3]
+    by = [{"customer": "ศิริ", "customer_id": "C1", "n": 3, "total": 1000},
+          {"customer": "IMAGO", "customer_id": "C2", "n": 1, "total": 5000}]
+    table = pj.list_table({"status": "approve"}, [ROW], 4, by_customer=by)
+    assert table.startswith("**แยกตามลูกค้า (2 ราย)**\n\n| ลูกค้า | จำนวนใบ | มูลค่ารวม (บาท ก่อน VAT) |")
+    assert "| ศิริ | 3 | 1,000.00 |\n| IMAGO | 1 | 5,000.00 |" in table and "**รายการล่าสุด 1 จากทั้งหมด 4 งาน**" in table
+    assert not pj.list_table({"status": "approve"}, [ROW], 1, by_customer=by[:1]).startswith("**แยกตามลูกค้า")
+    quotes = pj.customer_table([{"custName": "ศิริ", "currency": "THB", "n": 2, "total": 300},
+                                {"custName": "IMAGO", "currency": "USD", "n": 1, "total": 10}], quotations=True)
+    assert "| ศิริ | 2 | 300.00 THB |" in quotes and "| IMAGO | 1 | 10.00 USD |" in quotes
+    p = {"status": "approve", "date_from": dt.date(2026, 11, 1), "date_to": dt.date(2026, 11, 30), "keyword": None}
+    text = pj.to_context(p, {"rows": [ROW], "count": 4, "priced": 4, "total": 6000, "by_customer": by})
+    assert "ลูกค้า: 2 ราย — ระบบแนบตารางแยกตามลูกค้าครบทุกราย" in text and "ห้ามเลือกเฉพาะรายที่มูลค่าสูงสุด" in text
 
 
 def test_non_stream_chat_too(live):

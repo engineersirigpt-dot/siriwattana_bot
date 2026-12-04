@@ -2355,7 +2355,8 @@ def _try_priced_jobs_answer(
     answer = _tidy_data_answer(answer)
     if "prices" not in data and p.get("show_list", True):  # a list: the table is built in code
         if data.get("count"):
-            table = priced_jobs.list_table(p, data.get("rows") or [], int(data["count"]))
+            table = priced_jobs.list_table(p, data.get("rows") or [], int(data["count"]),
+                                           by_customer=data.get("by_customer"))
         else:
             table = priced_jobs.list_table(p, data.get("latest") or [], len(data.get("latest") or []),
                                            title="งานล่าสุดที่ตรงเงื่อนไข (นอกช่วงวันที่ที่ถาม)")
