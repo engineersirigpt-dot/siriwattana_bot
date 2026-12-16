@@ -28,6 +28,7 @@ import { API_BASE, api, getRole, getToken, goSignIn, rememberRole } from "@/lib/
 import { ConfirmModal } from "@/components/Modal";
 import { DashboardPanel } from "@/components/admin/DashboardPanel";
 import { UsagePanel } from "@/components/admin/UsagePanel";
+import { ModelHealthBanner } from "@/components/admin/ModelHealthBanner";
 import { translateJobs } from "@/components/chat/TranslationCard";
 
 type Pending = {
@@ -320,6 +321,9 @@ export default function AdminPage() {
             กลับไปแชท
           </button>
         </div>
+
+        {/* OpenAI model gone / shutting down soon */}
+        <ModelHealthBanner />
 
         {/* Tabs */}
         <div className="flex gap-2 mb-6 bg-surface/60 backdrop-blur-sm p-1.5 rounded-2xl shadow-sm border border-line w-fit">

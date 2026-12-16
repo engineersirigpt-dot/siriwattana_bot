@@ -227,11 +227,12 @@ def _call_usage(resp: Any) -> dict:
     u = getattr(resp, "usage", None)
     p = int(getattr(u, "input_tokens", 0) or 0)
     c = int(getattr(u, "output_tokens", 0) or 0)
+    used = llm._label(AGENT_MODEL, getattr(resp, "model", None))
     return {
-        "model": AGENT_MODEL,
+        "model": used,
         "prompt_tokens": p,
         "completion_tokens": c,
-        "cost_usd": estimate_cost_usd(AGENT_MODEL, p, c),
+        "cost_usd": estimate_cost_usd(used, p, c),
     }
 
 

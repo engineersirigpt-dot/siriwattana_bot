@@ -97,10 +97,33 @@ async def rate_limit_handler(request: Request, exc: RateLimitExceeded):
     )
 
 
+def _error_user(request: Request) -> dict | None:
+    """Who sent a request that crashed, from its bearer token (best effort, no raise)."""
+    try:
+        from jose import jwt as _jwt
+
+        from auth import JWT_ALG, JWT_SECRET
+
+        token = (request.headers.get("authorization") or "").removeprefix("Bearer ").strip()
+        if not token:
+            return None
+        uid = int(_jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALG])["sub"])
+        if use_postgres_auth():
+            from auth_pg import get_user_by_id_pg
+
+            row = get_user_by_id_pg(uid)
+            if row:
+                return {"id": uid, "username": row.get("username"), "role": row.get("role")}
+        return {"id": uid}
+    except Exception:  # noqa: BLE001
+        return None
+
+
 @app.exception_handler(Exception)
 async def unhandled_exception_handler(request: Request, exc: Exception):
     audit_log(
         "unhandled_error",
+        user=_error_user(request),
         detail={
             "path": request.url.path,
             "method": request.method,
@@ -109,9 +132,16 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
         },
         request=request,
     )
+    # This handler runs outside CORSMiddleware, so without these headers the
+    # browser hid the 500 and the user saw "เชื่อมต่อระบบไม่ได้ กรุณาตรวจสอบ
+    # อินเทอร์เน็ต" (2026-12-16, when gpt-5 had been shut down).
+    origin = request.headers.get("origin")
+    headers = ({"Access-Control-Allow-Origin": origin, "Access-Control-Allow-Credentials": "true", "Vary": "Origin"}
+               if origin and origin in cors_origins else {})
     return JSONResponse(
         status_code=500,
-        content={"detail": "Internal server error"},
+        content={"detail": "ระบบขัดข้องชั่วคราว กรุณาลองใหม่อีกครั้ง ถ้ายังไม่ได้ แจ้งผู้ดูแลระบบได้เลย"},
+        headers=headers,
     )
 
 
@@ -686,6 +716,12 @@ _PROOFREAD_RE = re.compile(
 
 def _is_proofread_request(text: str) -> bool:
     return bool(text) and _PROOFREAD_RE.search(text) is not None
+
+
+FILES_FAILED_ANSWER = (
+    "ขออภัย ครั้งนี้ระบบอ่านไฟล์หรือรูปที่แนบไม่สำเร็จ กรุณาลองส่งใหม่อีกครั้ง "
+    "ถ้ายังไม่ได้ แจ้งผู้ดูแลระบบได้เลย"
+)
 
 
 def _answer_files(
@@ -3309,9 +3345,16 @@ async def _chat_turn(
                 # Off the event loop: proofreading takes 10-40s, and running it
                 # inline froze every other request (4 concurrent proofreads ran
                 # one at a time; a plain "สวัสดี" waited 103s for its first byte).
-                answer, files_usage = await run_in_threadpool(
-                    _answer_files, prompt_question, image_urls, text_attachments, history
-                )
+                try:
+                    answer, files_usage = await run_in_threadpool(
+                        _answer_files, prompt_question, image_urls, text_attachments, history
+                    )
+                except Exception as e:
+                    # Saved like any answer, so the question and its files stay in
+                    # the history (a crash here used to leave no trace at all).
+                    audit_log("files_answer_failed", user=user, request=request,
+                              detail={"session_id": sid, "error_type": type(e).__name__, "error": str(e)[:300]})
+                    answer, files_usage = FILES_FAILED_ANSWER, {}
                 # Prepend notices: (1) long-document translation may be incomplete,
                 # (2) scanned PDF exceeded the 50-page vision cap — so the user
                 # knows the answer's limits and why.
@@ -5808,6 +5851,15 @@ def _admin_analytics_sqlite() -> dict:
         "recent_downvotes": recent_downvotes,
         "top_users": top_users,
     }
+
+
+@app.get("/admin/model-health")
+def admin_model_health(user: dict = Depends(require_admin)):
+    """Every OpenAI model in use, its shutdown date, and the ones to act on
+    (gone, or shutting down within MODEL_WARN_DAYS) for the admin page banner."""
+    import model_lifecycle
+
+    return model_lifecycle.health()
 
 
 @app.get("/admin/analytics")
