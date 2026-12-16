@@ -250,7 +250,7 @@ def run_code(
 
         kwargs: dict = {}
         if llm._is_reasoning_model(CI_MODEL):
-            kwargs["reasoning"] = {"effort": CI_REASONING_EFFORT}
+            kwargs["reasoning"] = {"effort": llm._effort_for(CI_MODEL, CI_REASONING_EFFORT)}
         try:
             resp = client.responses.create(
                 model=CI_MODEL,

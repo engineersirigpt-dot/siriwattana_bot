@@ -282,7 +282,8 @@ def run_agent(
                                    doc_engine.DOC_TIMEOUT_S if doc_enabled else 0)
     deadline = time.monotonic() + budget
     reasoning = (
-        {"reasoning": {"effort": AGENT_REASONING_EFFORT}} if llm._is_reasoning_model(AGENT_MODEL) else {}
+        {"reasoning": {"effort": llm._effort_for(AGENT_MODEL, AGENT_REASONING_EFFORT)}}
+        if llm._is_reasoning_model(AGENT_MODEL) else {}
     )
     result = AgentResult(answer="")
     seen: dict[tuple[str, str], str] = {}

@@ -287,3 +287,24 @@ def test_a_crash_reaches_the_browser_as_thai_text(monkeypatch):
     assert res.headers["access-control-allow-origin"] == "http://192.168.5.31:3031"
     assert "ระบบขัดข้อง" in res.json()["detail"]
     assert "access-control-allow-origin" not in other.headers
+
+
+# ── an effort set in the env that the model does not take (2026-12-16) ────
+
+def test_every_env_effort_is_mapped_to_one_the_model_takes(monkeypatch):
+    """prod had an effort of "minimal" (fine on gpt-5); gpt-5.6-terra rejected it
+    with 400 and every photo question failed. Each place that sends an effort
+    from the env must send the nearest one the model accepts."""
+    import agent
+    import code_interpreter
+    import proofread
+
+    monkeypatch.setattr(llm, "LLM_REASONING_EFFORT", "minimal")
+    assert llm._model_kwargs("gpt-5.6-terra", 10)["reasoning_effort"] == "none"
+    assert llm._model_kwargs("gpt-6.2-sol", 10)["reasoning_effort"] == "low"
+    assert llm._effort_for("gpt-5.6-terra", "minimal") == "none"
+    # the three places that send an effort of their own go through the same mapping
+    for mod, call in ((proofread, "llm._effort_for(llm.PROOFREAD_MODEL, llm.PROOFREAD_REASONING_EFFORT)"),
+                      (code_interpreter, "llm._effort_for(CI_MODEL, CI_REASONING_EFFORT)"),
+                      (agent, "llm._effort_for(AGENT_MODEL, AGENT_REASONING_EFFORT)")):
+        assert call in open(mod.__file__, encoding="utf-8").read(), mod.__name__
