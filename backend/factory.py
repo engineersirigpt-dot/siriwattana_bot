@@ -364,7 +364,12 @@ def effective_range(p: dict, today: dt.date) -> tuple[dt.date, dt.date]:
     kind = p.get("kind")
     if kind == "overdue":   # due dates years ago on recent jobs are data-entry noise: the last 30 days only
         yesterday = today - dt.timedelta(days=1)
-        return p.get("date_from") or today - dt.timedelta(days=30), min(p.get("date_to") or yesterday, yesterday)
+        d_from, d_to = p.get("date_from"), p.get("date_to")
+        if d_from and d_from > yesterday:
+            # "วันนี้มีงานไหนเลยกำหนด" means as of today, not due today: gpt-6-luna planned
+            # today..today, an empty range once it ends yesterday, and answered 0 (2026-12-16)
+            d_from = d_to = None
+        return d_from or today - dt.timedelta(days=30), min(d_to or yesterday, yesterday)
     # repairs and QC are records of what happened: a range never runs past today
     # ("สัปดาห์นี้ (16–22 พ.ย.)" was shown on the 19th, prod 2026-11-19)
     if kind == "repairs":
@@ -725,7 +730,7 @@ _PLAN_PROMPT = (
     '{"kind": "due"|"overdue"|"repairs"|"qc"|"customer"|"production"|"opened"|"none", "date_from": "YYYY-MM-DD"|null, '
     '"date_to": "YYYY-MM-DD"|null, "keyword": string|null, "status": "open"|"done"|"cancelled"|"running"|"stopped"|"waiting"|"finished"|"not_met"|"any", "shift": "day"|"night"|null}\n'
     "- due: งานที่ถึงกำหนดส่ง/ต้องส่งในช่วงเวลาหนึ่ง (เช่น 'สัปดาห์นี้มีงานต้องส่งกี่งาน')\n"
-    "- overdue: งานที่เลยกำหนดส่งแล้วแต่ยังส่งไม่ครบ\n"
+    "- overdue: งานที่เลยกำหนดส่งแล้วแต่ยังส่งไม่ครบ ('วันนี้/ตอนนี้มีงานไหนเลยกำหนด' = ณ วันนี้ → วันที่ null ทั้งคู่)\n"
     "- repairs: ใบแจ้งซ่อมเครื่องจักร (status: open=ยังไม่เสร็จ/ค้างซ่อม, done=ซ่อมเสร็จ, cancelled=ยกเลิก, any)\n"
     "- qc: ผลตรวจ QC / ปัญหาคุณภาพในช่วงเวลาหนึ่ง\n"
     "- customer: งานที่ยังไม่ปิดของลูกค้าหรือแบรนด์หนึ่ง และแต่ละงานถึงไหนแล้ว (เช่น 'งานของลูกค้า X ถึงไหนบ้าง', "
@@ -735,7 +740,7 @@ _PLAN_PROMPT = (
     "- production: การผลิตตามแผนประจำวัน (ข้อมูลหน้า Production Dashboard) — งานไหนผลิตอยู่/เสร็จ/ยังไม่เริ่ม "
     "ยอดผลิตเทียบแผน ของเสีย เครื่องหยุด รายวัน/รายเครื่อง/รายแผนก (เช่น 'วันนี้มีงานไหนผลิตบ้าง', "
     "'เมื่อวานเครื่อง L444 ผลิตได้เท่าไร', 'พรุ่งนี้มีแผนผลิตอะไรบ้าง', 'ตอนนี้เครื่องไหนหยุดอยู่', "
-    "'วันนี้แผนกไดคัทของเสียเท่าไร') — keyword = ชื่อเครื่อง แผนก เลขงาน หรือชื่องาน ถ้ามี · "
+    "'วันนี้แผนกไดคัทของเสียเท่าไร', 'เดือนที่แล้วงานเสร็จกี่งาน' → finished) — keyword = ชื่อเครื่อง แผนก เลขงาน หรือชื่องาน ถ้ามี · "
     "status: running=กำลังผลิต, stopped=เครื่องหยุด/ล้างเครื่อง, waiting=ยังไม่เริ่ม/รอ/ตั้งเครื่อง, "
     "finished=เสร็จแล้ว, not_met=ไม่ได้ตามแผน, any · shift: day=กะกลางวัน/กะเช้า, night=กะกลางคืน/กะดึก, "
     "null=ทุกกะ · วันทำงานเริ่ม 08:00 ('เมื่อคืน' = กะกลางคืนของเมื่อวาน) · ไม่ระบุวัน → null (วันนี้) · "
