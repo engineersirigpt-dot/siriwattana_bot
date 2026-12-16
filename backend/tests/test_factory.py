@@ -511,6 +511,17 @@ def test_qc_and_repair_ranges_end_today():
     assert fx.effective_range(dict(week, kind="due"), TODAY) == (dt.date(2026, 11, 16), dt.date(2026, 11, 22))
 
 
+def test_overdue_today_means_as_of_today():
+    # gpt-6-luna planned "วันนี้มีงานไหนเลยกำหนดส่งบ้าง" as today..today: an empty range once
+    # overdue ends yesterday, so the answer would have been 0 jobs (eval 2026-12-16)
+    last_30 = (TODAY - dt.timedelta(days=30), TODAY - dt.timedelta(days=1))
+    assert fx.effective_range({"kind": "overdue", "date_from": TODAY, "date_to": TODAY}, TODAY) == last_30
+    assert fx.effective_range({"kind": "overdue"}, TODAY) == last_30
+    # a range the user asked for in the past is kept
+    nov = {"kind": "overdue", "date_from": dt.date(2026, 11, 1), "date_to": dt.date(2026, 11, 10)}
+    assert fx.effective_range(nov, TODAY) == (dt.date(2026, 11, 1), dt.date(2026, 11, 10))
+
+
 def test_names_in_repair_notes_are_dropped():
     assert fx.scrub_names("-สั่งซื้อ Proximity Sensor PE-B7D จำนวน 2 ตัว(ณรงค์ศักดิ์)") == \
         "สั่งซื้อ Proximity Sensor PE-B7D จำนวน 2 ตัว"

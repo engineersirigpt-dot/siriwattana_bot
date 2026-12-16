@@ -1,9 +1,9 @@
 """
-translate_manual.py — แปลคู่มือเครื่องจักร (สแกน/ภาพ) EN -> ไทย ด้วย gpt-4.1 vision
+translate_manual.py — แปลคู่มือเครื่องจักร (สแกน/ภาพ) EN -> ไทย ด้วยโมเดลที่อ่านภาพได้ (TRANSLATE_MODEL)
 ออกผลเป็น Word (.docx) + PDF (.pdf)
 
 ออกแบบมาสำหรับเล่มหนา ~1000 หน้า:
-  * แปลทีละหน้าด้วย gpt-4.1 vision (อ่าน OCR + แปล ในขั้นตอนเดียว ไม่ต้อง tesseract)
+  * แปลทีละหน้าด้วย TRANSLATE_MODEL (อ่าน OCR + แปล ในขั้นตอนเดียว ไม่ต้อง tesseract)
   * checkpoint รายหน้า -> รันซ้ำ/รันต่อได้ ไม่จ่ายค่าแปลซ้ำ
   * ทำหลายหน้าพร้อมกัน (--workers)
   * markdown -> docx (renderer ในตัว: หัวข้อ/ตาราง/ตัวหนา/ภาพ)
@@ -36,20 +36,23 @@ HERE = Path(__file__).resolve().parent
 load_dotenv(HERE / ".env")
 
 # โมเดลแปลเอกสารแยกจาก LLM_MODEL (แชท) — เปลี่ยนแชทเป็น gpt-5 ได้โดยการแปลไม่กระทบ
-MODEL = os.getenv("TRANSLATE_MODEL", "gpt-4.1")
+# gpt-4.1 shuts down 2027-01-14 → gpt-6.1-terra (reads page images, writes Thai).
+MODEL = os.getenv("TRANSLATE_MODEL", "gpt-6.1-terra")
 
 
 def _gen_kwargs(temperature: float, n: int) -> dict:
     """gpt-4.1 & co.: temperature + max_tokens. Reasoning models (gpt-5…) reject
     both: max_completion_tokens (with room for reasoning) + effort low."""
-    if MODEL.lower().startswith(("gpt-5", "o1", "o3", "o4")):
+    if MODEL.lower().startswith(("gpt-5", "gpt-6", "o1", "o3", "o4")):
         return {"max_completion_tokens": n + 4000, "reasoning_effort": "low"}
     return {"temperature": temperature, "max_tokens": n}
 
 TEXT_LAYER_MIN = 60   # ตัวอักษรขั้นต่ำในหน้า ถึงจะถือว่าเป็น "หน้าดิจิทัล" (ใช้ไฮบริด)
-# gpt-4.1 ราคาโดยประมาณ (USD ต่อ 1M tokens) — ใช้ประเมินต้นทุนเท่านั้น
-PRICE_IN = 2.0
-PRICE_OUT = 8.0
+# ราคาโดยประมาณของ MODEL (USD ต่อ 1M tokens) — ใช้ประเมินต้นทุนเท่านั้น
+from pricing import get_pricing as _get_pricing  # noqa: E402
+
+PRICE_IN = _get_pricing(MODEL)["input"]
+PRICE_OUT = _get_pricing(MODEL)["output"]
 USD_TO_THB = 36.0
 
 THAI_FONT = "Sarabun"  # ฟอนต์มาตรฐานเอกสารไทย อ่านง่าย สวย (ติดตั้งจาก Google Fonts)
@@ -158,7 +161,9 @@ VERIFY_PROMPT = """\
 
 # ---------------------------------------------------------------- vision
 
-client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+import model_guard  # noqa: E402
+
+client = model_guard.guard(OpenAI(api_key=os.getenv("OPENAI_API_KEY")))
 
 
 def get_page_text(doc: fitz.Document, idx: int) -> str:
@@ -540,7 +545,7 @@ def render_markdown_to_docx(pages_md: list[tuple[int, str]], out_docx: Path, tit
     r.font.color.rgb = RGBColor(0x1F, 0x3A, 0x5F)
     h.alignment = WD_ALIGN_PARAGRAPH.CENTER
     sub = doc.add_paragraph()
-    r = sub.add_run("แปลโดย gpt-4.1 — เอกสารแปลเพื่อใช้งานภายใน Sirivatana Interprint")
+    r = sub.add_run(f"แปลโดย AI ({MODEL}) — เอกสารแปลเพื่อใช้งานภายใน Sirivatana Interprint")
     _set_run_font(r, THAI_FONT, 11)
     r.font.color.rgb = RGBColor(0x66, 0x66, 0x66)
     sub.alignment = WD_ALIGN_PARAGRAPH.CENTER
@@ -1045,7 +1050,7 @@ def translate_pdf(
 
 
 def main():
-    ap = argparse.ArgumentParser(description="แปลคู่มือเครื่องจักร EN->ไทย (gpt-4.1 vision)")
+    ap = argparse.ArgumentParser(description=f"แปลคู่มือเครื่องจักร EN->ไทย ({MODEL})")
     ap.add_argument("pdf", help="path ไฟล์ PDF ต้นฉบับ (สแกนได้)")
     ap.add_argument("--out", help="ชื่อไฟล์ผลลัพธ์ (ไม่ต้องใส่นามสกุล)", default=None)
     ap.add_argument("--pages", help="ช่วงหน้า เช่น 1-50 หรือ 1-10,20-25 (ดีฟอลต์ทั้งเล่ม)")

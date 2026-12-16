@@ -88,14 +88,15 @@ def test_safety_prompt_exempts_questions_about_oneself_only():
 def test_translation_has_its_own_model(monkeypatch):
     import importlib
 
-    monkeypatch.setenv("LLM_MODEL", "gpt-5")                            # chat moved to gpt-5…
+    monkeypatch.setenv("LLM_MODEL", "gpt-5")                            # chat on another model…
     monkeypatch.delenv("TRANSLATE_MODEL", raising=False)
     try:
-        assert importlib.reload(tm).MODEL == "gpt-4.1"                    # …translation did not
-        assert tm._gen_kwargs(0.2, 12000) == {"temperature": 0.2, "max_tokens": 12000}
-        monkeypatch.setenv("TRANSLATE_MODEL", "gpt-5")
-        importlib.reload(tm)
+        assert importlib.reload(tm).MODEL == "gpt-6.1-terra"              # …translation keeps its own
         assert tm._gen_kwargs(0.2, 12000) == {"max_completion_tokens": 16000, "reasoning_effort": "low"}
+        monkeypatch.setenv("TRANSLATE_MODEL", "gpt-4.1")                  # an older chat model
+        importlib.reload(tm)
+        assert tm._gen_kwargs(0.2, 12000) == {"temperature": 0.2, "max_tokens": 12000}
+        assert (tm.PRICE_IN, tm.PRICE_OUT) == (2.0, 8.0)
     finally:
         monkeypatch.delenv("TRANSLATE_MODEL", raising=False)
         importlib.reload(tm)

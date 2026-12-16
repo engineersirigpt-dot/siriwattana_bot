@@ -10,7 +10,7 @@ of the static keywords, e.g.:
     "ต้นทุนกล่อง CP เท่าไหร่"     ← no keyword match, classifier returns PRICING
 
 Design:
-- Uses a small fast model (gpt-4o-mini by default) — ~300ms, ~$0.0001 per call.
+- Uses a small fast model (gpt-6-luna by default, LLM_MODEL_CLASSIFIER) — about $0.0001 per call.
 - LRU-cached on normalized question so repeat queries are free.
 - Fail OPEN on errors (returns None / OK) so a classifier outage never blocks
   legitimate users — the keyword filter still guards the obvious cases.
@@ -28,7 +28,7 @@ from pricing import estimate_cost_usd
 
 # Its own setting (falls back to the routing classifier's) — the safety gate
 # runs before every answer, so it's tuned and evaluated on its own.
-CLASSIFIER_MODEL = os.getenv("SENSITIVITY_CLASSIFIER_MODEL") or os.getenv("LLM_MODEL_CLASSIFIER", "gpt-4o-mini")
+CLASSIFIER_MODEL = os.getenv("SENSITIVITY_CLASSIFIER_MODEL") or os.getenv("LLM_MODEL_CLASSIFIER", "gpt-6-luna")
 
 
 def _call_kwargs(n: int) -> dict:
@@ -119,7 +119,9 @@ _last_call = threading.local()
 def _get_client() -> OpenAI:
     global _client
     if _client is None:
-        _client = OpenAI(api_key=os.environ["OPENAI_API_KEY"])
+        import model_guard
+
+        _client = model_guard.guard(OpenAI(api_key=os.environ["OPENAI_API_KEY"]))
     return _client
 
 

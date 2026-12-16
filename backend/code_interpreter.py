@@ -31,10 +31,9 @@ CODE_INTERPRETER_USERS = {
     u.strip() for u in os.getenv("CODE_INTERPRETER_USERS", "").split(",") if u.strip()
 }
 
-# gpt-5 (the default chat model) supports the tool, so no model switch is
-# needed. In testing: correct totals in 1 run / ~27s; gpt-5.6-terra took 13
-# runs for the same task.
-CI_MODEL = os.getenv("CODE_INTERPRETER_MODEL", "gpt-5")
+# In testing gpt-5 got correct totals in 1 run / ~27s; gpt-5.6-terra took 13
+# runs for the same task. gpt-5 was shut down 2026-12-11: gpt-6.2-sol replaces it.
+CI_MODEL = os.getenv("CODE_INTERPRETER_MODEL", "gpt-6.2-sol")
 CI_REASONING_EFFORT = os.getenv("CODE_INTERPRETER_REASONING_EFFORT", "low")
 
 # ── Limits ──────────────────────────────────────────────────────────────────
@@ -251,7 +250,7 @@ def run_code(
 
         kwargs: dict = {}
         if llm._is_reasoning_model(CI_MODEL):
-            kwargs["reasoning"] = {"effort": CI_REASONING_EFFORT}
+            kwargs["reasoning"] = {"effort": llm._effort_for(CI_MODEL, CI_REASONING_EFFORT)}
         try:
             resp = client.responses.create(
                 model=CI_MODEL,
@@ -319,11 +318,12 @@ def run_code(
             u = getattr(r, "usage", None)
             p += int(getattr(u, "input_tokens", 0) or 0)
             c += int(getattr(u, "output_tokens", 0) or 0)
+        used = llm._label(CI_MODEL, getattr(responses[-1], "model", None))
         usage = {
-            "model": CI_MODEL,
+            "model": used,
             "prompt_tokens": p,
             "completion_tokens": c,
-            "cost_usd": estimate_cost_usd(CI_MODEL, p, c) + (CI_CONTAINER_USD if calls else 0.0),
+            "cost_usd": estimate_cost_usd(used, p, c) + (CI_CONTAINER_USD if calls else 0.0),
         }
         return CIResult(answer=answer, files=files, usage=usage, code_runs=len(calls))
     finally:

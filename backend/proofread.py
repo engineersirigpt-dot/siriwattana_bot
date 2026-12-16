@@ -532,7 +532,7 @@ def _llm_candidates(question: str, sources: list[_Source]) -> tuple[list[dict], 
         return [], {}
     kwargs = llm._model_kwargs(llm.PROOFREAD_MODEL, 32000)
     if "reasoning_effort" in kwargs:
-        kwargs["reasoning_effort"] = llm.PROOFREAD_REASONING_EFFORT
+        kwargs["reasoning_effort"] = llm._effort_for(llm.PROOFREAD_MODEL, llm.PROOFREAD_REASONING_EFFORT)
     res = llm._get_client().chat.completions.create(
         model=llm.PROOFREAD_MODEL,
         messages=[

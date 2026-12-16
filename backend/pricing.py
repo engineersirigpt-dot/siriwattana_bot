@@ -5,10 +5,12 @@ USD per 1,000,000 tokens (matches OpenAI's published pricing format).
 When OpenAI changes prices or we adopt a new model, update the dict here —
 every cost calculation across the codebase reads from this module.
 
-Last verified: 2026-06-18 — https://openai.com/api/pricing/
+Last verified: 2026-12-14 — https://developers.openai.com/api/docs/pricing
 """
 
 from __future__ import annotations
+
+import re
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -34,10 +36,19 @@ MODEL_PRICING_USD_PER_1M_TOKENS: dict[str, dict[str, float]] = {
     # long-context is $4/$18 but most of our calls are short.
     "gpt-5.6-terra":   {"input": 2.00,  "output": 12.00},
     "gpt-5.5":         {"input": 5.00,  "output": 30.00},
+    # GPT-6 family (pricing page, 2026-12-14): sol replaces gpt-5, terra
+    # gpt-5-mini, luna gpt-4.1 / gpt-4o-mini. Standard tier, short context.
+    "gpt-6.3-astra":   {"input": 8.00,  "output": 40.00},
+    "gpt-6.2-sol":     {"input": 2.00,  "output": 10.00},
+    "gpt-6.1-sol":     {"input": 2.00,  "output": 10.00},
+    "gpt-6.1-terra":   {"input": 1.00,  "output": 5.00},
+    "gpt-6-luna":      {"input": 0.10,  "output": 0.50},
 
     # Image models — billed by tokens (text input / image output). Image gen
     # cost is tracked as a flat per-image estimate (llm.IMAGE_GEN_COST_USD); these
     # entries let estimate_cost_usd work if ever called with the token counts.
+    "gpt-image-2.6-sunburst": {"input": 5.00, "output": 30.00},
+    "gpt-image-2.6-flare":    {"input": 5.00, "output": 30.00},
     "gpt-image-2":     {"input": 5.00,  "output": 30.00},
     "gpt-image-1.5":   {"input": 5.00,  "output": 32.00},
     "gpt-image-1":     {"input": 5.00,  "output": 40.00},
@@ -61,9 +72,19 @@ USD_TO_THB: float = 36.0
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+_SNAPSHOT = re.compile(r"-\d{4}-\d{2}-\d{2}$")
+
+
+def canonical(model: str) -> str:
+    """The model a dated snapshot belongs to: gpt-4.1-2025-04-14 → gpt-4.1.
+    API responses name the snapshot that answered."""
+    return _SNAPSHOT.sub("", (model or "").strip())
+
+
 def get_pricing(model: str) -> dict[str, float]:
-    """Return the pricing dict for `model`, falling back to DEFAULT_PRICING."""
-    return MODEL_PRICING_USD_PER_1M_TOKENS.get(model, DEFAULT_PRICING)
+    """Return the pricing dict for `model` (or its dated snapshot), falling back to DEFAULT_PRICING."""
+    table = MODEL_PRICING_USD_PER_1M_TOKENS
+    return table.get(model) or table.get(canonical(model), DEFAULT_PRICING)
 
 
 def estimate_cost_usd(
@@ -98,4 +119,4 @@ def estimate_cost_thb(
 
 def is_known_model(model: str) -> bool:
     """True if `model` has a real pricing entry (not the DEFAULT fallback)."""
-    return model in MODEL_PRICING_USD_PER_1M_TOKENS
+    return model in MODEL_PRICING_USD_PER_1M_TOKENS or canonical(model) in MODEL_PRICING_USD_PER_1M_TOKENS

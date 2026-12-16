@@ -10,15 +10,18 @@ from openai import OpenAI
 
 from pricing import estimate_cost_usd
 
-# Main answer model. gpt-5 (better instruction-following + reasoning) is the
-# default; override with the LLM_MODEL env var (e.g. back to "gpt-4.1") without
-# a rebuild. Cost is tracked per-answer in the dashboard so the swap is easy to
-# evaluate/revert.
-LLM_MODEL = os.getenv("LLM_MODEL", "gpt-5")
+# Models (2026-12-16): OpenAI shut gpt-5 / gpt-5-mini down on 2026-12-11 and
+# shuts gpt-4.1 / gpt-4o-mini down on 2027-01-14, so the defaults are its GPT-6
+# replacements: sol for gpt-5 work (files, proofreading, Code Interpreter),
+# terra for chat and gpt-5-mini work, luna for the short classifier calls.
+# Every one can be overridden by its env var without a rebuild; shutdown dates
+# live in model_lifecycle.py, and model_guard retries a call on a fallback
+# model when OpenAI reports its model gone.
+LLM_MODEL = os.getenv("LLM_MODEL", "gpt-6.1-terra")
 
-# NOTE: LLM_MODEL_FILES (below) reads images + documents. gpt-5 is multimodal
-# and reads them more accurately than gpt-4.1; run at LLM_REASONING_EFFORT (low)
-# so files stay reasonably fast. Override with the env var if needed.
+# NOTE: LLM_MODEL_FILES (below) reads images + documents — and writes every MI /
+# price lookup answer (answer_with_files). Runs at LLM_REASONING_EFFORT (low) so
+# files stay reasonably fast.
 
 # How hard gpt-5 / o-series "think" before answering. The API default (medium)
 # put a simple chat answer at 30-40s — unusable for an interactive assistant.
@@ -27,24 +30,27 @@ LLM_MODEL = os.getenv("LLM_MODEL", "gpt-5")
 # deliberation that only pays off on hard problems. Tune without a rebuild:
 # minimal | low | medium | high.
 LLM_REASONING_EFFORT = os.getenv("LLM_REASONING_EFFORT", "low")
-LLM_MODEL_FILES = os.getenv("LLM_MODEL_FILES", "gpt-5")
-LLM_MODEL_CALC = os.getenv("LLM_MODEL_CALC", "gpt-5-mini")
+LLM_MODEL_FILES = os.getenv("LLM_MODEL_FILES", "gpt-6.2-sol")
+LLM_MODEL_CALC = os.getenv("LLM_MODEL_CALC", "gpt-6.1-terra")
 # Keep classifier on the cheapest model — it just routes "general" vs "calc",
 # doesn't need strong Thai context reasoning like the main answer model.
-LLM_MODEL_CLASSIFIER = os.getenv("LLM_MODEL_CLASSIFIER", "gpt-4o-mini")
+LLM_MODEL_CLASSIFIER = os.getenv("LLM_MODEL_CLASSIFIER", "gpt-6-luna")
 
 # Proofreading ("ตรวจคำผิด" on an attachment) — see proofread.py. gpt-5 checks
 # the OCR'd text. Effort low matched high exactly on the labelled set (0 false
 # positives, same typos found) at ~1/4 the time and cost — high spent 5-20k
 # reasoning tokens on ~1k of input. medium let one OCR misread through;
-# gpt-5.6-terra / minimal were faster but missed real typos.
-PROOFREAD_MODEL = os.getenv("PROOFREAD_MODEL", "gpt-5")
+# gpt-5.6-terra / minimal were faster but missed real typos. (Measured on gpt-5;
+# gpt-6.2-sol is its replacement.)
+PROOFREAD_MODEL = os.getenv("PROOFREAD_MODEL", "gpt-6.2-sol")
 PROOFREAD_REASONING_EFFORT = os.getenv("PROOFREAD_REASONING_EFFORT", "low")
 
 # Image generation. gpt-image-2 (newer + cheaper than gpt-image-1: output tokens
 # $30 vs $40 /1M) is the default. Billed by image tokens; a 1024x1536 high image
 # ≈ 5,488 output tokens ≈ $0.16 (~6 ฿) — the flat estimate below tracks that.
-IMAGE_MODEL = os.getenv("IMAGE_MODEL", "gpt-image-2")
+# gpt-image-2 shuts down 2027-02-10; gpt-image-2.6-sunburst ("detailed visual
+# work", same price) replaces it.
+IMAGE_MODEL = os.getenv("IMAGE_MODEL", "gpt-image-2.6-sunburst")
 # "auto" lets gpt-image-1 pick the aspect ratio that fits the content (a
 # landscape scene comes out wide, a portrait subject tall, etc.). Posters are
 # the one case we pin explicitly (see below) so headings never get clipped.
@@ -69,7 +75,7 @@ IMAGE_POSTER_BRAND = os.getenv("IMAGE_POSTER_BRAND", "0").strip().lower() not in
 # English image prompt before hitting gpt-image-1 — the same trick ChatGPT uses
 # to get polished results. Set IMAGE_PROMPT_ENHANCE=0 to send prompts raw.
 IMAGE_PROMPT_ENHANCE = os.getenv("IMAGE_PROMPT_ENHANCE", "1").strip().lower() not in {"0", "false", "no"}
-IMAGE_PROMPT_MODEL = os.getenv("IMAGE_PROMPT_MODEL", "gpt-5.6-terra")
+IMAGE_PROMPT_MODEL = os.getenv("IMAGE_PROMPT_MODEL", "gpt-6.1-terra")
 
 # For posters/cards/flyers: generate a TEXT-FREE background, then draw the Thai
 # headings ourselves with a real font (see image_compose) — perfect Thai text
@@ -129,7 +135,9 @@ _client: OpenAI | None = None
 def _get_client() -> OpenAI:
     global _client
     if _client is None:
-        _client = OpenAI(api_key=os.environ["OPENAI_API_KEY"])
+        import model_guard
+
+        _client = model_guard.guard(OpenAI(api_key=os.environ["OPENAI_API_KEY"]))
     return _client
 
 
@@ -501,6 +509,7 @@ def _is_reasoning_model(model: str) -> bool:
     m = model.lower()
     return (
         m.startswith("gpt-5")
+        or m.startswith("gpt-6")
         or m.startswith("o1")
         or m.startswith("o3")
         or m.startswith("o4")
@@ -518,9 +527,29 @@ def _model_kwargs(model: str, n: int, effort: str | None = None) -> dict:
     if _is_reasoning_model(model):
         return {
             "max_completion_tokens": n,
-            "reasoning_effort": effort or LLM_REASONING_EFFORT,
+            "reasoning_effort": _effort_for(model, effort or LLM_REASONING_EFFORT),
         }
     return {"max_tokens": n}
+
+
+def _effort_for(model: str, effort: str) -> str:
+    """The effort this model accepts nearest to `effort` (gpt-6.2-sol rejects
+    none, the gpt-5 family has no none, gpt-5.x no minimal). A model we hold no
+    effort list for gets `effort` as asked."""
+    import model_router
+
+    caps = model_router.model_caps(model)
+    return (model_router.effort_for(model, effort) or effort) if caps and caps["efforts"] else effort
+
+
+def _label(model: str, answered_by: Any) -> str:
+    """The model to bill and log: the one asked for, unless the response names a
+    different one (model_guard fell back), e.g. gpt-5 asked, gpt-5.6-terra-… answered."""
+    from pricing import canonical
+
+    if not isinstance(answered_by, str) or not answered_by:
+        return model
+    return model if canonical(answered_by) in (model, canonical(model)) else canonical(answered_by)
 
 
 def _classifier_kwargs(model: str, n: int) -> dict:
@@ -594,6 +623,7 @@ def _extract_usage(response: Any, model: str) -> dict:
     usage_obj = getattr(response, "usage", None)
     p = int(getattr(usage_obj, "prompt_tokens", 0) or 0)
     c = int(getattr(usage_obj, "completion_tokens", 0) or 0)
+    model = _label(model, getattr(response, "model", None))
     return {
         "model": model,
         "prompt_tokens": p,
@@ -1140,7 +1170,7 @@ def answer_freely(
 # url_citation annotations. gpt-5.6-terra (verified: works with the tool and
 # returns citations) is smarter than gpt-4o for synthesising results. NOTE:
 # gpt-5-search-api is NOT compatible with the Responses API — don't use it here.
-WEB_SEARCH_MODEL = os.getenv("WEB_SEARCH_MODEL", "gpt-5.6-terra")
+WEB_SEARCH_MODEL = os.getenv("WEB_SEARCH_MODEL", "gpt-6.1-terra")
 # Flat surcharge per search on top of token cost (OpenAI bills web-search tool
 # calls separately). ~$0.03/search is a safe estimate for the dashboard.
 WEB_SEARCH_SURCHARGE_USD = float(os.getenv("WEB_SEARCH_SURCHARGE_USD", "0.03"))
@@ -1233,11 +1263,12 @@ def answer_with_web_search(
     u = getattr(resp, "usage", None)
     p = int(getattr(u, "input_tokens", 0) or 0)
     c = int(getattr(u, "output_tokens", 0) or 0)
+    used = _label(WEB_SEARCH_MODEL, getattr(resp, "model", None))
     usage = {
-        "model": WEB_SEARCH_MODEL,
+        "model": used,
         "prompt_tokens": p,
         "completion_tokens": c,
-        "cost_usd": estimate_cost_usd(WEB_SEARCH_MODEL, p, c) + WEB_SEARCH_SURCHARGE_USD,
+        "cost_usd": estimate_cost_usd(used, p, c) + WEB_SEARCH_SURCHARGE_USD,
     }
     return text, citations, usage
 
@@ -1288,7 +1319,8 @@ def _stream_answer(chosen: str, messages: list[dict], usage_holder: dict | None,
                 yield delta
         # `usage` arrives on the final chunk only when include_usage=True.
         if usage_holder is not None and getattr(chunk, "usage", None):
-            usage_holder.update(_routed_usage(_extract_usage_from_chunk(chunk.usage, used),
+            usage_holder.update(_routed_usage(_extract_usage_from_chunk(
+                chunk.usage, _label(used, getattr(chunk, "model", None))),
                                               effort, used_effort, chosen))
 
 

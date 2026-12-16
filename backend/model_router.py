@@ -52,6 +52,10 @@ def routing_enabled_for(user: dict) -> bool:
 # the model accepts.
 _EFFORTS_GPT5 = ("minimal", "low", "medium", "high")
 _EFFORTS_GPT51 = ("none", "low", "medium", "high")
+# GPT-6 model pages (2026-12-14): terra and luna take none…max; sol and astra
+# reject none. An unlisted gpt-6.x gets the three every GPT-6 model takes.
+_EFFORTS_GPT6 = ("none", "low", "medium", "high", "xhigh", "max")
+_EFFORTS_GPT6_NO_NONE = ("low", "medium", "high", "xhigh", "max")
 _CHAT_TOOLS = frozenset({"chat", "stream", "vision", "function_tools", "web_search", "code_interpreter"})
 MODEL_CAPS: dict[str, dict] = {
     "gpt-5":         {"efforts": _EFFORTS_GPT5, "caps": _CHAT_TOOLS, "verified": True},
@@ -65,6 +69,12 @@ MODEL_CAPS: dict[str, dict] = {
     "gpt-5.5":       {"efforts": _EFFORTS_GPT51, "caps": _CHAT_TOOLS, "verified": True},
     "gpt-5.6":       {"efforts": _EFFORTS_GPT51, "caps": _CHAT_TOOLS, "verified": False},
     "gpt-5.6-terra": {"efforts": _EFFORTS_GPT51, "caps": _CHAT_TOOLS, "verified": True},
+    "gpt-6":         {"efforts": ("low", "medium", "high"), "caps": _CHAT_TOOLS, "verified": False},
+    "gpt-6-luna":    {"efforts": _EFFORTS_GPT6, "caps": _CHAT_TOOLS, "verified": False},
+    "gpt-6.1-terra": {"efforts": _EFFORTS_GPT6, "caps": _CHAT_TOOLS, "verified": False},
+    "gpt-6.1-sol":   {"efforts": _EFFORTS_GPT6_NO_NONE, "caps": _CHAT_TOOLS, "verified": False},
+    "gpt-6.2-sol":   {"efforts": _EFFORTS_GPT6_NO_NONE, "caps": _CHAT_TOOLS, "verified": False},
+    "gpt-6.3-astra": {"efforts": _EFFORTS_GPT6_NO_NONE, "caps": _CHAT_TOOLS, "verified": False},
     "gpt-4.1":       {"efforts": (), "caps": _CHAT_TOOLS, "verified": True},
     "gpt-4o":        {"efforts": (), "caps": _CHAT_TOOLS - {"code_interpreter"}, "verified": True},
     "o3":            {"efforts": ("low", "medium", "high"), "caps": _CHAT_TOOLS, "verified": False},
@@ -105,7 +115,7 @@ def effort_for(model: str, effort: str | None) -> str | None:
     alias = {"minimal": "none", "none": "minimal"}.get(effort)
     if alias in allowed:
         return alias
-    order = ("none", "minimal", "low", "medium", "high")
+    order = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
     want = order.index(effort) if effort in order else 2
     return min(allowed, key=lambda e: abs(order.index(e) - want) if e in order else 9)
 
@@ -118,10 +128,10 @@ def _tier(name: str, model: str, effort: str) -> tuple[str, str]:
 
 
 TIERS = {
-    "light": _tier("light", "gpt-5-mini", "minimal"),
+    "light": _tier("light", "gpt-6-luna", "minimal"),
     "standard": _tier("standard", llm.LLM_MODEL, llm.LLM_REASONING_EFFORT),
     "calc": _tier("calc", llm.LLM_MODEL_CALC, "medium"),
-    "deep": _tier("deep", llm.LLM_MODEL, "medium"),
+    "deep": _tier("deep", llm.LLM_MODEL_FILES, "medium"),
 }
 _RANK = {"light": 0, "standard": 1, "calc": 1, "deep": 2}
 
