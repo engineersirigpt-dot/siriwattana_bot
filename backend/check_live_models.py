@@ -118,4 +118,15 @@ check("Code Interpreter, documents", code_interpreter.CI_MODEL, lambda: llm._get
 ).output_text.strip())
 check("knowledge base search", rag_pg.EMBEDDING_MODEL, lambda: f"{len(rag_pg._client().embeddings.create(model=rag_pg.EMBEDDING_MODEL, input='ทดสอบ').data[0].embedding)} numbers")
 
+# Since model_guard: a model OpenAI has shut down is answered by a fallback, so its line
+# above reads OK. The guard remembers it; that is a FAIL to act on.
+try:
+    import model_guard
+
+    for gone_model, info in model_guard.gone().items():
+        failed += 1
+        print(f"FAIL {'model shut down by OpenAI':<34} {gone_model:<16} answered by fallback {info.get('fallback')}")
+except ImportError:
+    pass
+
 print(f"\n{'ALL OK' if not failed else f'{failed} FAILED'} · not checked: image generation ({llm.IMAGE_MODEL}), voice")
